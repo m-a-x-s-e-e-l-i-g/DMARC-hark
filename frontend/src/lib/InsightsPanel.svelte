@@ -3,9 +3,19 @@
 
   const totalMessages = $derived(summary?.total_count ?? 0)
   const passRate = $derived(summary?.pass_rate ?? 0)
-  const failRate = $derived(summary?.pass_rate != null ? Math.max(0, 100 - Number(summary.pass_rate)) : 0)
+  const failRate = $derived(summary?.fail_rate ?? 0)
   const failCount = $derived(summary?.fail_count ?? 0)
   const reportCount = $derived(summary?.report_count ?? 0)
+  const protectedRate = $derived(summary?.protected_rate ?? 0)
+  const protectedCount = $derived(summary?.protected_count ?? 0)
+  const failingSourceCount = $derived(summary?.failing_source_count ?? 0)
+  const policy = $derived(summary?.policy ?? {})
+  const spfAlignmentGap = $derived(
+    Math.max(0, Number(summary?.spf_auth_pass_rate ?? 0) - Number(summary?.spf_aligned_rate ?? 0))
+  )
+  const dkimAlignmentGap = $derived(
+    Math.max(0, Number(summary?.dkim_auth_pass_rate ?? 0) - Number(summary?.dkim_aligned_rate ?? 0))
+  )
 
   const sortedSources = $derived(
     [...sources].sort((left, right) => (right.total_count ?? 0) - (left.total_count ?? 0))
@@ -14,13 +24,13 @@
   const topSource = $derived(sortedSources[0] ?? null)
   const riskySources = $derived(
     sortedSources.filter((source) => {
-      const total = source.total_count ?? 0
-      return (
-        (source.disposition && source.disposition !== 'none') ||
-        (source.spf_pass ?? total) < total ||
-        (source.dkim_pass ?? total) < total
-      )
+      return (source.fail_count ?? 0) > 0 || (source.reject_count ?? 0) > 0 || (source.quarantine_count ?? 0) > 0
     })
+  )
+  const topRiskSource = $derived(
+    [...riskySources].sort(
+      (left, right) => (right.fail_count ?? 0) - (left.fail_count ?? 0) || (right.total_count ?? 0) - (left.total_count ?? 0)
+    )[0] ?? null
   )
 
   const recentFailures = $derived(
@@ -50,15 +60,16 @@
 
   function healthTone() {
     if (!totalMessages) return 'quiet'
-    if (failRate >= 15 || failCount >= 100) return 'critical'
-    if (failRate >= 5 || riskySources.length > 0) return 'attention'
+    if ((failRate >= 15 || failCount >= 100) && policy?.policy_p === 'none') return 'critical'
+    if (failRate >= 15 || failCount >= 100) return 'attention'
+    if (failRate >= 5 || riskySources.length > 0 || protectedRate < failRate) return 'attention'
     return 'healthy'
   }
 
   function healthTitle() {
     const tone = healthTone()
-    if (tone === 'critical') return 'Needs quick attention'
-    if (tone === 'attention') return 'Mostly healthy, with some issues'
+    if (tone === 'critical') return 'Mail is failing and policy is not enforcing yet'
+    if (tone === 'attention') return 'Mostly healthy, with a few sender issues to clean up'
     if (tone === 'healthy') return 'Looking healthy'
     return 'Waiting for data'
   }
@@ -70,14 +81,61 @@
     }
 
     if (tone === 'critical') {
-      return `${formatPercent(failRate)} of checked mail is failing DMARC. Start with the flagged sources below.`
+      return `${formatPercent(failRate)} of checked mail is failing DMARC, and your published policy is still set to monitor only.`
     }
 
     if (tone === 'attention') {
-      return `${formatPercent(passRate)} of checked mail passes cleanly, but a few senders still need review.`
+      return `${formatPercent(passRate)} of checked mail passes DMARC, but a small group of senders still needs cleanup.`
     }
 
-    return `${formatPercent(passRate)} of checked mail passes cleanly. Nothing urgent stands out right now.`
+    return `${formatPercent(passRate)} of checked mail passes DMARC and policy coverage looks stable.`
+  }
+
+  function policyTitle() {
+    const mode = policy?.policy_p ?? 'none'
+    if (mode === 'reject') return 'Failing mail should be blocked'
+    if (mode === 'quarantine') return 'Failing mail should be sent to spam or review'
+    return 'Policy is monitor only'
+  }
+
+  function policyMessage() {
+    if (!totalMessages) {
+      return 'Once reports are imported, this card will explain whether failing mail is only being watched or actively held back.'
+    }
+
+    if ((policy?.policy_p ?? 'none') === 'none') {
+      return `Only ${formatPercent(protectedRate)} of observed mail is being quarantined or rejected. Reports are visible, but most failing mail is not being blocked by policy.`
+    }
+
+    if ((policy?.policy_pct ?? 100) < 100) {
+      return `Policy is set to ${policy.policy_p} for ${policy.policy_pct}% of mail. Some failing mail may still get through because enforcement is only partial.`
+    }
+
+    return `${formatCount(protectedCount)} messages were quarantined or rejected in the current dataset, which suggests policy enforcement is active.`
+  }
+
+  function alignmentTitle() {
+    if (spfAlignmentGap >= 10 || dkimAlignmentGap >= 10) {
+      return 'Some mail is authenticated but not fully aligned'
+    }
+
+    return 'Authentication and domain alignment are close'
+  }
+
+  function alignmentMessage() {
+    if (!totalMessages) {
+      return 'This helps spot third-party senders that are technically sending mail, but not in a way DMARC fully trusts.'
+    }
+
+    if (dkimAlignmentGap >= spfAlignmentGap && dkimAlignmentGap >= 10) {
+      return `DKIM passes on ${formatPercent(summary?.dkim_auth_pass_rate ?? 0)} of mail, but only ${formatPercent(summary?.dkim_aligned_rate ?? 0)} is aligned to ${domain}. That usually points to a sender setup issue, not an outage.`
+    }
+
+    if (spfAlignmentGap >= 10) {
+      return `SPF passes on ${formatPercent(summary?.spf_auth_pass_rate ?? 0)} of mail, but only ${formatPercent(summary?.spf_aligned_rate ?? 0)} is aligned to ${domain}. This often means forwarding or a third-party sender needs configuration work.`
+    }
+
+    return 'There is no large gap between mail that authenticates and mail that aligns to your domain, which is a good sign.'
   }
 
   function trendMessage() {
@@ -109,6 +167,11 @@
       <p class="summary-copy">{healthMessage()}</p>
     </div>
     <div class="hero-stat">
+      <span>Policy</span>
+      <strong>{policy?.policy_p ?? 'none'}</strong>
+      <small>{policy?.policy_pct ?? 100}% of mail, subdomains: {policy?.policy_sp ?? 'none'}</small>
+    </div>
+    <div class="hero-stat secondary-stat">
       <span>Messages checked</span>
       <strong>{formatCount(totalMessages)}</strong>
       <small>Across {formatCount(reportCount)} reports</small>
@@ -117,9 +180,9 @@
 
   <div class="insight-grid">
     <article class="insight-card">
-      <p class="card-label">What is going well</p>
-      <h3>{formatPercent(passRate)} passed cleanly</h3>
-      <p>SPF passed for {formatPercent(summary?.spf_pass_rate ?? 0)} and DKIM passed for {formatPercent(summary?.dkim_pass_rate ?? 0)}.</p>
+      <p class="card-label">Policy protection</p>
+      <h3>{policyTitle()}</h3>
+      <p>{policyMessage()}</p>
     </article>
 
     <article class="insight-card">
@@ -134,16 +197,25 @@
     </article>
 
     <article class="insight-card warn-card">
-      <p class="card-label">What needs a look</p>
-      {#if riskySources.length > 0}
-        <h3>{riskySources.length} source{riskySources.length === 1 ? '' : 's'} flagged</h3>
-        <p>{riskySources[0].source_ip ?? 'A source'} is the first place to review.</p>
+      <p class="card-label">Likely setup gap</p>
+      <h3>{alignmentTitle()}</h3>
+      <p>{alignmentMessage()}</p>
+    </article>
+
+    <article class="insight-card warn-card">
+      <p class="card-label">Where to start</p>
+      {#if topRiskSource}
+        <h3>{topRiskSource.source_ip ?? 'Unknown source'}</h3>
+        <p>
+          Responsible for {formatCount(topRiskSource.fail_count ?? 0)} failing messages.
+          {#if topRiskSource.header_from} It is sending as {topRiskSource.header_from}.{/if}
+        </p>
       {:else if failCount > 0}
-        <h3>{formatCount(failCount)} failed messages</h3>
-        <p>There are failures recorded, but no single source stands out yet.</p>
+        <h3>{formatCount(failCount)} failing messages</h3>
+        <p>There are DMARC failures in the current dataset, but they are not concentrated in one obvious sender.</p>
       {:else}
         <h3>No obvious issues</h3>
-        <p>No risky senders stand out in the latest imported data.</p>
+        <p>No sender stands out as a recurring DMARC problem right now.</p>
       {/if}
     </article>
 
@@ -152,7 +224,7 @@
       <h3>{trendMessage()}</h3>
       <p>
         {#if recentFailures.length > 0}
-          Latest failure seen on {formatDate(recentFailures[0].date_begin)}.
+          Latest failing record seen on {formatDate(recentFailures[0].date_begin)} across {formatCount(failingSourceCount)} source{failingSourceCount === 1 ? '' : 's'}.
         {:else}
           No recent failure records were found.
         {/if}
@@ -170,7 +242,7 @@
 
   .hero {
     display: grid;
-    grid-template-columns: minmax(0, 1.7fr) minmax(220px, 0.8fr);
+    grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(190px, 0.75fr));
     gap: 1rem;
     padding: 1.3rem;
     border-radius: 20px;
@@ -233,6 +305,10 @@
     border-radius: 16px;
     background: rgba(255, 255, 255, 0.88);
     border: 1px solid #e2e8f0;
+  }
+
+  .secondary-stat {
+    background: rgba(255, 255, 255, 0.72);
   }
 
   .hero-stat span,

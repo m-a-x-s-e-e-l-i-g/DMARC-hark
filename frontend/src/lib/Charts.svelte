@@ -28,7 +28,7 @@
       data: {
         labels: sorted.map((d) => d.date),
         datasets: [{
-          label: 'Messages with failures',
+          label: 'Messages failing DMARC',
           data: sorted.map((d) => d.fail_count),
           borderColor: '#dc2626',
           backgroundColor: 'rgba(220,38,38,0.1)',
@@ -65,6 +65,7 @@
   const totalMessages = $derived(summary?.total_count ?? 0)
   const failCount = $derived(summary?.fail_count ?? 0)
   const failRate = $derived(totalMessages ? (failCount / totalMessages) * 100 : 0)
+  const protectedRate = $derived(summary?.protected_rate ?? 0)
 
   function formatPercent(value) {
     return `${Number(value ?? 0).toFixed(1)}%`
@@ -76,7 +77,7 @@
     <p class="eyebrow">Trend</p>
     <h2>Failure pattern over time</h2>
     {#if summary && totalMessages > 0}
-      <p class="lead">{formatPercent(failRate)} of checked messages failed DMARC in the current dataset.</p>
+      <p class="lead">{formatPercent(failRate)} of checked messages failed DMARC in the current dataset, and {formatPercent(protectedRate)} were actively quarantined or rejected.</p>
     {:else}
       <p class="lead">Once data is imported, this chart helps you spot whether problems are growing or settling down.</p>
     {/if}

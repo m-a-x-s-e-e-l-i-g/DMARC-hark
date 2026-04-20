@@ -10,18 +10,20 @@
   const topSources = $derived(sorted.slice(0, 5))
 
   function isSuspicious(row) {
-    const total = row.total_count ?? 0
-    return (
-      (row.disposition && row.disposition !== 'none') ||
-      (row.spf_pass ?? total) < total ||
-      (row.dkim_pass ?? total) < total
-    )
+    return (row.fail_count ?? 0) > 0 || (row.reject_count ?? 0) > 0 || (row.quarantine_count ?? 0) > 0
   }
 
-  function dispositionClass(disp) {
-    if (disp === 'reject') return 'bad'
-    if (disp === 'quarantine') return 'warn'
+  function actionClass(row) {
+    if ((row.reject_count ?? 0) > 0) return 'bad'
+    if ((row.quarantine_count ?? 0) > 0) return 'warn'
     return 'ok'
+  }
+
+  function actionLabel(row) {
+    if ((row.reject_count ?? 0) > 0) return 'Rejecting some mail'
+    if ((row.quarantine_count ?? 0) > 0) return 'Quarantining some mail'
+    if ((row.fail_count ?? 0) > 0) return 'Failing but monitor only'
+    return 'Passing cleanly'
   }
 
   function passBadgeClass(passes, total) {
@@ -47,15 +49,16 @@
           <div class="source-main">
             <div>
               <h3>{row.source_ip ?? 'Unknown source'}</h3>
-              <p>{row.header_from ?? 'No header-from value'}</p>
+              <p>{row.header_from ?? row.envelope_from ?? 'No sender domain shown'}</p>
             </div>
             <strong>{row.total_count ?? 0}</strong>
           </div>
 
           <div class="source-meta">
-            <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? 'none'}</span>
-            <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">SPF {row.spf_pass ?? 0}/{row.total_count ?? 0}</span>
-            <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">DKIM {row.dkim_pass ?? 0}/{row.total_count ?? 0}</span>
+            <span class="badge {actionClass(row)}">{actionLabel(row)}</span>
+            <span class="badge {passBadgeClass(row.pass_count, row.total_count)}">DMARC {row.pass_count ?? 0}/{row.total_count ?? 0}</span>
+            <span class="badge {passBadgeClass(row.spf_aligned_count, row.total_count)}">SPF aligned {row.spf_aligned_count ?? 0}/{row.total_count ?? 0}</span>
+            <span class="badge {passBadgeClass(row.dkim_aligned_count, row.total_count)}">DKIM aligned {row.dkim_aligned_count ?? 0}/{row.total_count ?? 0}</span>
             {#if isSuspicious(row)}
               <span class="warn-badge">Needs review</span>
             {/if}
@@ -71,11 +74,12 @@
           <thead>
             <tr>
               <th>IP Address</th>
-              <th>Header From</th>
+              <th>Sending Domain</th>
               <th>Count</th>
-              <th>Disposition</th>
-              <th>SPF Passes</th>
-              <th>DKIM Passes</th>
+              <th>Action</th>
+              <th>DMARC Passes</th>
+              <th>SPF Aligned</th>
+              <th>DKIM Aligned</th>
             </tr>
           </thead>
           <tbody>
@@ -87,16 +91,19 @@
                     <span class="warn-badge">Needs review</span>
                   {/if}
                 </td>
-                <td>{row.header_from ?? '—'}</td>
+                <td>{row.header_from ?? row.envelope_from ?? '—'}</td>
                 <td>{row.total_count ?? '—'}</td>
                 <td>
-                  <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
+                  <span class="badge {actionClass(row)}">{actionLabel(row)}</span>
                 </td>
                 <td>
-                  <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">{row.spf_pass ?? 0} / {row.total_count ?? 0}</span>
+                  <span class="badge {passBadgeClass(row.pass_count, row.total_count)}">{row.pass_count ?? 0} / {row.total_count ?? 0}</span>
                 </td>
                 <td>
-                  <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">{row.dkim_pass ?? 0} / {row.total_count ?? 0}</span>
+                  <span class="badge {passBadgeClass(row.spf_aligned_count, row.total_count)}">{row.spf_aligned_count ?? 0} / {row.total_count ?? 0}</span>
+                </td>
+                <td>
+                  <span class="badge {passBadgeClass(row.dkim_aligned_count, row.total_count)}">{row.dkim_aligned_count ?? 0} / {row.total_count ?? 0}</span>
                 </td>
               </tr>
             {/each}

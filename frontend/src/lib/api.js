@@ -26,5 +26,11 @@ export const getDomainTrend = (domain) =>
 export const triggerIngest = () =>
   request('/ingest', { method: 'POST' })
 
+export const stopIngest = () =>
+  request('/ingest/stop', { method: 'POST' })
+
+export const resetDatabase = () =>
+  request('/database/reset', { method: 'POST' })
+
 export const getIngestStatus = () =>
   request('/ingest/status')

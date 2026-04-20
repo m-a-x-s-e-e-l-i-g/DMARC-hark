@@ -1,6 +1,19 @@
 import sqlite3
 
 
+def _table_columns(conn, table_name):
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def _ensure_columns(conn, table_name, columns):
+    existing = _table_columns(conn, table_name)
+    for column_name, definition in columns.items():
+        if column_name in existing:
+            continue
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+
+
 def init_db(db_path):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -15,6 +28,11 @@ def init_db(db_path):
             report_id   TEXT UNIQUE NOT NULL,
             date_begin  INTEGER,
             date_end    INTEGER,
+            policy_adkim TEXT,
+            policy_aspf TEXT,
+            policy_p    TEXT,
+            policy_sp   TEXT,
+            policy_pct  INTEGER,
             raw_xml     TEXT,
             created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
         );
@@ -29,7 +47,14 @@ def init_db(db_path):
             dkim_alignment  TEXT,
             spf_result      TEXT,
             spf_alignment   TEXT,
-            header_from     TEXT
+            dkim_domain     TEXT,
+            dkim_selector   TEXT,
+            spf_domain      TEXT,
+            header_from     TEXT,
+            envelope_from   TEXT,
+            envelope_to     TEXT,
+            override_reason_type TEXT,
+            override_reason_comment TEXT
         );
 
         CREATE TABLE IF NOT EXISTS ingest_runs (
@@ -45,6 +70,24 @@ def init_db(db_path):
             finished_at     DATETIME
         );
     """)
+
+    _ensure_columns(conn, "reports", {
+        "policy_adkim": "TEXT",
+        "policy_aspf": "TEXT",
+        "policy_p": "TEXT",
+        "policy_sp": "TEXT",
+        "policy_pct": "INTEGER",
+    })
+    _ensure_columns(conn, "records", {
+        "dkim_domain": "TEXT",
+        "dkim_selector": "TEXT",
+        "spf_domain": "TEXT",
+        "envelope_from": "TEXT",
+        "envelope_to": "TEXT",
+        "override_reason_type": "TEXT",
+        "override_reason_comment": "TEXT",
+    })
+
     conn.commit()
     return conn
 
@@ -66,9 +109,11 @@ def insert_report(conn, data):
     cursor = conn.execute(
         """
         INSERT INTO reports
-            (policy_domain, org_name, email, report_id, date_begin, date_end, raw_xml)
+            (policy_domain, org_name, email, report_id, date_begin, date_end,
+             policy_adkim, policy_aspf, policy_p, policy_sp, policy_pct, raw_xml)
         VALUES
-            (:policy_domain, :org_name, :email, :report_id, :date_begin, :date_end, :raw_xml)
+            (:policy_domain, :org_name, :email, :report_id, :date_begin, :date_end,
+             :policy_adkim, :policy_aspf, :policy_p, :policy_sp, :policy_pct, :raw_xml)
         """,
         data,
     )
@@ -81,10 +126,16 @@ def insert_record(conn, data):
         """
         INSERT INTO records
             (report_id, source_ip, count, disposition,
-             dkim_result, dkim_alignment, spf_result, spf_alignment, header_from)
+             dkim_result, dkim_alignment, spf_result, spf_alignment,
+             dkim_domain, dkim_selector, spf_domain,
+             header_from, envelope_from, envelope_to,
+             override_reason_type, override_reason_comment)
         VALUES
             (:report_id, :source_ip, :count, :disposition,
-             :dkim_result, :dkim_alignment, :spf_result, :spf_alignment, :header_from)
+             :dkim_result, :dkim_alignment, :spf_result, :spf_alignment,
+             :dkim_domain, :dkim_selector, :spf_domain,
+             :header_from, :envelope_from, :envelope_to,
+             :override_reason_type, :override_reason_comment)
         """,
         data,
     )
@@ -108,14 +159,24 @@ def get_domain_summary(conn, domain):
         """
         SELECT
             SUM(rc.count)                                                          AS total_count,
-            SUM(CASE WHEN rc.disposition = 'none'
-                      AND rc.dkim_result = 'pass'
-                      AND rc.spf_result  = 'pass' THEN rc.count ELSE 0 END)       AS pass_count,
-            SUM(CASE WHEN rc.disposition != 'none'
-                      OR  rc.dkim_result != 'pass'
-                      OR  rc.spf_result  != 'pass' THEN rc.count ELSE 0 END)      AS fail_count,
-            SUM(CASE WHEN rc.spf_result  = 'pass' THEN rc.count ELSE 0 END)       AS spf_pass,
-            SUM(CASE WHEN rc.dkim_result = 'pass' THEN rc.count ELSE 0 END)       AS dkim_pass,
+            SUM(CASE WHEN rc.dkim_alignment = 'pass'
+                      OR  rc.spf_alignment  = 'pass' THEN rc.count ELSE 0 END)    AS pass_count,
+            SUM(CASE WHEN COALESCE(rc.dkim_alignment, 'fail') != 'pass'
+                      AND COALESCE(rc.spf_alignment, 'fail')  != 'pass'
+                     THEN rc.count ELSE 0 END)                                     AS fail_count,
+            SUM(CASE WHEN rc.spf_alignment = 'pass' THEN rc.count ELSE 0 END)     AS spf_aligned_count,
+            SUM(CASE WHEN rc.dkim_alignment = 'pass' THEN rc.count ELSE 0 END)    AS dkim_aligned_count,
+            SUM(CASE WHEN rc.spf_result = 'pass' THEN rc.count ELSE 0 END)        AS spf_auth_pass_count,
+            SUM(CASE WHEN rc.dkim_result = 'pass' THEN rc.count ELSE 0 END)       AS dkim_auth_pass_count,
+            SUM(CASE WHEN rc.disposition = 'reject' THEN rc.count ELSE 0 END)     AS reject_count,
+            SUM(CASE WHEN rc.disposition = 'quarantine' THEN rc.count ELSE 0 END) AS quarantine_count,
+            SUM(CASE WHEN COALESCE(rc.disposition, 'none') = 'none'
+                     THEN rc.count ELSE 0 END)                                     AS none_count,
+            COUNT(DISTINCT CASE
+                WHEN COALESCE(rc.dkim_alignment, 'fail') != 'pass'
+                 AND COALESCE(rc.spf_alignment, 'fail')  != 'pass'
+                THEN COALESCE(NULLIF(rc.source_ip, ''), '__unknown__')
+            END)                                                                   AS failing_source_count,
             COUNT(DISTINCT r.id)                                                   AS report_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
@@ -123,7 +184,22 @@ def get_domain_summary(conn, domain):
         """,
         (domain,),
     ).fetchone()
-    return dict(row) if row else {}
+    if not row:
+        return {}
+
+    summary = dict(row)
+    latest_policy = conn.execute(
+        """
+        SELECT policy_p, policy_sp, policy_pct, policy_adkim, policy_aspf
+        FROM reports
+        WHERE policy_domain = ?
+        ORDER BY date_end DESC, id DESC
+        LIMIT 1
+        """,
+        (domain,),
+    ).fetchone()
+    summary["policy"] = dict(latest_policy) if latest_policy else {}
+    return summary
 
 
 def get_domain_sources(conn, domain):
@@ -132,14 +208,26 @@ def get_domain_sources(conn, domain):
         SELECT
             rc.source_ip,
             rc.header_from,
+            rc.envelope_from,
+            rc.envelope_to,
             SUM(rc.count)                                                     AS total_count,
-            SUM(CASE WHEN rc.dkim_result = 'pass' THEN rc.count ELSE 0 END)  AS dkim_pass,
-            SUM(CASE WHEN rc.spf_result  = 'pass' THEN rc.count ELSE 0 END)  AS spf_pass,
-            rc.disposition
+            SUM(CASE WHEN rc.dkim_alignment = 'pass' THEN rc.count ELSE 0 END) AS dkim_aligned_count,
+            SUM(CASE WHEN rc.spf_alignment  = 'pass' THEN rc.count ELSE 0 END) AS spf_aligned_count,
+            SUM(CASE WHEN rc.dkim_result = 'pass' THEN rc.count ELSE 0 END)    AS dkim_auth_pass_count,
+            SUM(CASE WHEN rc.spf_result  = 'pass' THEN rc.count ELSE 0 END)    AS spf_auth_pass_count,
+            SUM(CASE WHEN rc.dkim_alignment = 'pass'
+                      OR  rc.spf_alignment  = 'pass' THEN rc.count ELSE 0 END)  AS pass_count,
+            SUM(CASE WHEN COALESCE(rc.dkim_alignment, 'fail') != 'pass'
+                      AND COALESCE(rc.spf_alignment, 'fail')  != 'pass'
+                     THEN rc.count ELSE 0 END)                                   AS fail_count,
+            SUM(CASE WHEN rc.disposition = 'reject' THEN rc.count ELSE 0 END)   AS reject_count,
+            SUM(CASE WHEN rc.disposition = 'quarantine' THEN rc.count ELSE 0 END) AS quarantine_count,
+            SUM(CASE WHEN COALESCE(rc.disposition, 'none') = 'none'
+                     THEN rc.count ELSE 0 END)                                   AS none_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
         WHERE r.policy_domain = ?
-        GROUP BY rc.source_ip, rc.header_from, rc.disposition
+        GROUP BY rc.source_ip, rc.header_from, rc.envelope_from, rc.envelope_to
         ORDER BY total_count DESC
         """,
         (domain,),
@@ -156,18 +244,24 @@ def get_domain_failures(conn, domain):
             rc.disposition,
             rc.dkim_result,
             rc.dkim_alignment,
+                        rc.dkim_domain,
+                        rc.dkim_selector,
             rc.spf_result,
             rc.spf_alignment,
+                        rc.spf_domain,
             rc.header_from,
+                        rc.envelope_from,
+                        rc.envelope_to,
+                        rc.override_reason_type,
+                        rc.override_reason_comment,
             r.date_begin,
             r.date_end,
             r.org_name
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
         WHERE r.policy_domain = ?
-          AND (rc.disposition != 'none'
-               OR rc.dkim_result != 'pass'
-               OR rc.spf_result  != 'pass')
+                    AND (COALESCE(rc.dkim_alignment, 'fail') != 'pass'
+                             AND COALESCE(rc.spf_alignment, 'fail') != 'pass')
         ORDER BY r.date_begin DESC
         """,
         (domain,),
@@ -180,9 +274,9 @@ def get_failure_trend(conn, domain):
         """
         SELECT
             DATE(r.date_begin, 'unixepoch') AS date,
-            SUM(CASE WHEN rc.disposition != 'none'
-                      OR  rc.dkim_result != 'pass'
-                      OR  rc.spf_result  != 'pass' THEN rc.count ELSE 0 END) AS fail_count,
+            SUM(CASE WHEN COALESCE(rc.dkim_alignment, 'fail') != 'pass'
+                      AND COALESCE(rc.spf_alignment, 'fail') != 'pass'
+                     THEN rc.count ELSE 0 END) AS fail_count,
             SUM(rc.count) AS total_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
@@ -193,6 +287,14 @@ def get_failure_trend(conn, domain):
         (domain,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def reset_database(conn):
+    conn.execute("DELETE FROM records")
+    conn.execute("DELETE FROM reports")
+    conn.execute("DELETE FROM ingest_runs")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('records', 'reports', 'ingest_runs')")
+    conn.commit()
 
 
 def create_ingest_run(conn, data):
@@ -270,3 +372,16 @@ def has_running_ingest_run(conn):
         """
     ).fetchone()
     return row is not None
+
+
+def get_running_ingest_run(conn):
+    row = conn.execute(
+        """
+        SELECT *
+        FROM ingest_runs
+        WHERE status = 'running'
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return dict(row) if row else None

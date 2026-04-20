@@ -3,29 +3,24 @@
 
   const pct = (v) => (v == null ? '—' : `${Number(v).toFixed(1)}%`)
   const num = (v) => (v == null ? '—' : Number(v).toLocaleString())
-
-  // fail_rate is derived from pass_rate since the backend only returns pass_rate
-  const failRate = $derived(
-    summary?.pass_rate != null ? pct(100 - Number(summary.pass_rate)) : '—'
-  )
 </script>
 
 <div class="cards">
   <div class="card pass">
-    <div class="label">Passing Cleanly</div>
+    <div class="label">Passing DMARC</div>
     <div class="value">{pct(summary?.pass_rate)}</div>
   </div>
   <div class="card fail">
-    <div class="label">Need Review</div>
-    <div class="value">{failRate}</div>
+    <div class="label">Failing DMARC</div>
+    <div class="value">{pct(summary?.fail_rate)}</div>
   </div>
   <div class="card">
-    <div class="label">Messages Checked</div>
-    <div class="value">{num(summary?.total_count)}</div>
+    <div class="label">Protected By Policy</div>
+    <div class="value">{pct(summary?.protected_rate)}</div>
   </div>
   <div class="card">
-    <div class="label">Reports Imported</div>
-    <div class="value">{num(summary?.report_count)}</div>
+    <div class="label">Risky Sources</div>
+    <div class="value">{num(summary?.failing_source_count)}</div>
   </div>
 </div>
 

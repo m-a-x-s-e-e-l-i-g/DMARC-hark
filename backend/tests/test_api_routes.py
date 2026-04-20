@@ -5,6 +5,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from app.database import create_ingest_run, get_db, insert_record, insert_report
 from main import create_app
 
 
@@ -33,6 +34,64 @@ def cleanup_db_path(db_path):
         os.remove(db_path)
     except FileNotFoundError:
         pass
+
+
+def seed_domain(client, domain="example.com"):
+    conn = get_db(client.application.config["DB_PATH"])
+    try:
+        report_id = insert_report(conn, {
+            "policy_domain": domain,
+            "org_name": "Example Receiver",
+            "email": "reports@example.net",
+            "report_id": "report-1",
+            "date_begin": 1700000000,
+            "date_end": 1700086399,
+            "policy_adkim": "r",
+            "policy_aspf": "r",
+            "policy_p": "quarantine",
+            "policy_sp": "reject",
+            "policy_pct": 100,
+            "raw_xml": None,
+        })
+
+        insert_record(conn, {
+            "report_id": report_id,
+            "source_ip": "203.0.113.1",
+            "count": 5,
+            "disposition": "none",
+            "dkim_result": "fail",
+            "dkim_alignment": "fail",
+            "spf_result": "pass",
+            "spf_alignment": "pass",
+            "dkim_domain": "mailer.example.net",
+            "dkim_selector": "selector1",
+            "spf_domain": "example.com",
+            "header_from": domain,
+            "envelope_from": "bounce.example.net",
+            "envelope_to": "alerts@example.net",
+            "override_reason_type": "",
+            "override_reason_comment": "",
+        })
+        insert_record(conn, {
+            "report_id": report_id,
+            "source_ip": "198.51.100.42",
+            "count": 3,
+            "disposition": "quarantine",
+            "dkim_result": "fail",
+            "dkim_alignment": "fail",
+            "spf_result": "fail",
+            "spf_alignment": "fail",
+            "dkim_domain": "mail.example.net",
+            "dkim_selector": "selector2",
+            "spf_domain": "mail.example.net",
+            "header_from": domain,
+            "envelope_from": "mail.example.net",
+            "envelope_to": "alerts@example.net",
+            "override_reason_type": "forwarded",
+            "override_reason_comment": "Seen through a forwarding service",
+        })
+    finally:
+        conn.close()
 
 
 def test_domains_route_available_with_and_without_api_prefix():
@@ -65,10 +124,103 @@ def test_ingest_status_route_available_with_and_without_api_prefix():
         restore_db_path(previous_db_path)
 
 
+def test_domain_summary_uses_dmarc_alignment_not_both_checks():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        seed_domain(client)
+
+        response = client.get("/api/domain/example.com/summary")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["total_count"] == 8
+        assert payload["pass_count"] == 5
+        assert payload["fail_count"] == 3
+        assert payload["pass_rate"] == 62.5
+        assert payload["fail_rate"] == 37.5
+        assert payload["spf_aligned_rate"] == 62.5
+        assert payload["dkim_aligned_rate"] == 0
+        assert payload["spf_auth_pass_rate"] == 62.5
+        assert payload["protected_rate"] == 37.5
+        assert payload["failing_source_count"] == 1
+        assert payload["policy"]["policy_p"] == "quarantine"
+        assert payload["policy"]["policy_sp"] == "reject"
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
+def test_stop_ingest_returns_conflict_when_nothing_is_running():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        response = client.post("/api/ingest/stop")
+
+        assert response.status_code == 409
+        assert "No ingest run" in response.get_json()["error"]
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
+def test_database_reset_clears_reports_and_runs():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        seed_domain(client)
+
+        response = client.post("/api/database/reset")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["reset"] is True
+
+        domains_response = client.get("/api/domains")
+        ingest_status_response = client.get("/api/ingest/status")
+
+        assert domains_response.get_json() == []
+        assert ingest_status_response.get_json()["runs"] == []
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
+def test_stop_ingest_reconciles_stale_running_row():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        conn = get_db(client.application.config["DB_PATH"])
+        try:
+            create_ingest_run(conn, {
+                "status": "running",
+                "imap_folder": "INBOX",
+            })
+        finally:
+            conn.close()
+
+        response = client.post("/api/ingest/stop")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["message"].startswith("Mailbox sync was already finishing")
+
+        status_response = client.get("/api/ingest/status")
+        runs = status_response.get_json()["runs"]
+        assert runs[0]["status"] == "cancelled"
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
 if __name__ == "__main__":
     tests = [
         test_domains_route_available_with_and_without_api_prefix,
         test_ingest_status_route_available_with_and_without_api_prefix,
+        test_domain_summary_uses_dmarc_alignment_not_both_checks,
+        test_stop_ingest_returns_conflict_when_nothing_is_running,
+        test_stop_ingest_reconciles_stale_running_row,
+        test_database_reset_clears_reports_and_runs,
     ]
 
     passed = 0

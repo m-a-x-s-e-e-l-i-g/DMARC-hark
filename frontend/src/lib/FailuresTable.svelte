@@ -13,8 +13,8 @@
   )
 
   const preview = $derived(sorted.slice(0, 5))
-  const rejectCount = $derived(sorted.filter((row) => row.disposition === 'reject').length)
-  const quarantineCount = $derived(sorted.filter((row) => row.disposition === 'quarantine').length)
+  const rejectCount = $derived(sorted.reduce((total, row) => total + (row.disposition === 'reject' ? Number(row.count ?? 0) : 0), 0))
+  const quarantineCount = $derived(sorted.reduce((total, row) => total + (row.disposition === 'quarantine' ? Number(row.count ?? 0) : 0), 0))
 
   function fmtDate(ts) {
     if (!ts) return '—'
@@ -33,7 +33,7 @@
     <div>
       <p class="eyebrow">Failures</p>
       <h2>Recent issues worth checking</h2>
-      <p class="subcopy">A short list first. Open the full log only when you need the raw record view.</p>
+      <p class="subcopy">These are the records where DMARC did not align. The badges separate what authenticated from what actually matched your domain.</p>
     </div>
     <div class="failure-summary">
       <span>{rejectCount} reject</span>
@@ -49,16 +49,26 @@
           <div class="failure-top">
             <div>
               <h3>{row.source_ip ?? 'Unknown source'}</h3>
-              <p>{fmtDate(row.date_begin)}{#if row.header_from} for {row.header_from}{/if}</p>
+              <p>
+                {fmtDate(row.date_begin)}
+                {#if row.header_from} for {row.header_from}{/if}
+                {#if row.override_reason_type} · reason: {row.override_reason_type}{/if}
+              </p>
             </div>
             <span class="count-pill">{row.count ?? 0}</span>
           </div>
 
           <div class="failure-meta">
             <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
-            <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">SPF {row.spf_result ?? '—'}</span>
-            <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">DKIM {row.dkim_result ?? '—'}</span>
+            <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">SPF auth {row.spf_result ?? '—'}</span>
+            <span class="badge {row.spf_alignment === 'pass' ? 'ok' : 'bad'}">SPF aligned {row.spf_alignment ?? '—'}</span>
+            <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">DKIM auth {row.dkim_result ?? '—'}</span>
+            <span class="badge {row.dkim_alignment === 'pass' ? 'ok' : 'bad'}">DKIM aligned {row.dkim_alignment ?? '—'}</span>
           </div>
+
+          {#if row.override_reason_comment}
+            <p class="reason-note">{row.override_reason_comment}</p>
+          {/if}
         </article>
       {/each}
     </div>
@@ -72,10 +82,13 @@
               <th>Date</th>
               <th>Source IP</th>
               <th>Count</th>
-              <th>Disposition</th>
-              <th>SPF</th>
-              <th>DKIM</th>
+              <th>Action</th>
+              <th>SPF Auth</th>
+              <th>SPF Aligned</th>
+              <th>DKIM Auth</th>
+              <th>DKIM Aligned</th>
               <th>Header From</th>
+              <th>Reason</th>
             </tr>
           </thead>
           <tbody>
@@ -91,9 +104,16 @@
                   <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">{row.spf_result ?? '—'}</span>
                 </td>
                 <td>
+                  <span class="badge {row.spf_alignment === 'pass' ? 'ok' : 'bad'}">{row.spf_alignment ?? '—'}</span>
+                </td>
+                <td>
                   <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">{row.dkim_result ?? '—'}</span>
                 </td>
+                <td>
+                  <span class="badge {row.dkim_alignment === 'pass' ? 'ok' : 'bad'}">{row.dkim_alignment ?? '—'}</span>
+                </td>
                 <td>{row.header_from ?? '—'}</td>
+                <td>{row.override_reason_type ?? '—'}</td>
               </tr>
             {/each}
           </tbody>
@@ -202,6 +222,12 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
+  }
+
+  .reason-note {
+    color: #64748b;
+    font-size: 0.88rem;
+    line-height: 1.45;
   }
 
   .details-panel {

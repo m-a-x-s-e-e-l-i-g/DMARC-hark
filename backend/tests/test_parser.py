@@ -37,6 +37,8 @@ SAMPLE_XML = b"""<?xml version="1.0" encoding="UTF-8" ?>
     </row>
     <identifiers>
       <header_from>example.com</header_from>
+      <envelope_from>bounce.example.com</envelope_from>
+      <envelope_to>inbox@example.net</envelope_to>
     </identifiers>
     <auth_results>
       <dkim>
@@ -58,19 +60,24 @@ SAMPLE_XML = b"""<?xml version="1.0" encoding="UTF-8" ?>
         <disposition>quarantine</disposition>
         <dkim>fail</dkim>
         <spf>fail</spf>
+        <reason>
+          <type>forwarded</type>
+          <comment>Seen through a forwarding service</comment>
+        </reason>
       </policy_evaluated>
     </row>
     <identifiers>
       <header_from>example.com</header_from>
+      <envelope_from>mail.example.net</envelope_from>
     </identifiers>
     <auth_results>
       <dkim>
-        <domain>example.com</domain>
+        <domain>mail.example.net</domain>
         <result>fail</result>
         <selector>default</selector>
       </dkim>
       <spf>
-        <domain>example.com</domain>
+        <domain>mail.example.net</domain>
         <result>fail</result>
       </spf>
     </auth_results>
@@ -122,6 +129,11 @@ def test_parse_passing_record():
     assert rec["dkim_alignment"] == "pass"
     assert rec["spf_alignment"] == "pass"
     assert rec["header_from"] == "example.com"
+    assert rec["dkim_domain"] == "example.com"
+    assert rec["dkim_selector"] == "default"
+    assert rec["spf_domain"] == "example.com"
+    assert rec["envelope_from"] == "bounce.example.com"
+    assert rec["envelope_to"] == "inbox@example.net"
 
 
 def test_parse_failing_record():
@@ -134,6 +146,10 @@ def test_parse_failing_record():
     assert rec["spf_result"] == "fail"
     assert rec["dkim_alignment"] == "fail"
     assert rec["spf_alignment"] == "fail"
+    assert rec["dkim_domain"] == "mail.example.net"
+    assert rec["spf_domain"] == "mail.example.net"
+    assert rec["override_reason_type"] == "forwarded"
+    assert rec["override_reason_comment"] == "Seen through a forwarding service"
 
 
 def test_parse_gzip_xml():

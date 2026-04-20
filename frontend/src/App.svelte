@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte'
   import Svelecte from 'svelecte'
   import { getDomains, getDomainSummary, getDomainSources, getDomainFailures,
-           getDomainTrend, getIngestStatus, triggerIngest } from './lib/api.js'
+           getDomainTrend, getIngestStatus, triggerIngest, stopIngest, resetDatabase } from './lib/api.js'
   import InsightsPanel from './lib/InsightsPanel.svelte'
   import SummaryCards from './lib/SummaryCards.svelte'
   import Charts from './lib/Charts.svelte'
@@ -24,6 +24,9 @@
   let ingestRunning = $state(false)
   let ingestRuns = $state([])
   let lastCompletedIngest = $state(null)
+  let stopRequested = $state(false)
+  let stopBusy = $state(false)
+  let resetBusy = $state(false)
   let ingestStatusTimer = null
   let ingestPollTimer = null
   let preferredDomain = ''
@@ -148,10 +151,12 @@
       ingestRunning = backendRunning
 
       if (!wasRunning && backendRunning) {
+        stopRequested = false
         setIngestStatus('Mailbox sync is running. New results will appear automatically.', null)
       }
 
       if (wasRunning && !backendRunning) {
+        stopRequested = false
         const latestRun = data.last_completed_run ?? data.last_run
         if (latestRun) {
           setIngestStatus(formatIngestStatus(latestRun))
@@ -196,6 +201,14 @@
       return 'Ingest complete.'
     }
 
+    if (stats.status === 'cancelled') {
+      return 'Mailbox sync stopped. Imported reports remain in the database.'
+    }
+
+    if (stats.status === 'failed' && stats.error_message) {
+      return `Mailbox sync failed: ${stats.error_message}`
+    }
+
     const parts = []
 
     if (typeof stats.fetched === 'number') parts.push(`${stats.fetched} fetched`)
@@ -204,30 +217,75 @@
     if (typeof stats.errors === 'number') parts.push(`${stats.errors} errors`)
 
     return parts.length > 0
-      ? `Ingest complete: ${parts.join(', ')}.`
-      : 'Ingest complete.'
+      ? `${stats.status === 'completed_with_errors' ? 'Mailbox sync finished with issues' : 'Mailbox sync finished'}: ${parts.join(', ')}.`
+      : 'Mailbox sync finished.'
   }
 
   async function handleIngest() {
     if (ingestRunning) return
 
     ingestRunning = true
+    stopRequested = false
     refreshIngestPolling()
     setIngestStatus('Checking the mailbox and importing reports…', null)
 
     try {
       const res = await triggerIngest()
       ingestRuns = res.run ? [res.run, ...ingestRuns.filter((run) => run.id !== res.run.id)] : ingestRuns
-      lastCompletedIngest = res.run ?? lastCompletedIngest
-      await loadDomains()
-      if (selectedDomain) {
-        await loadDomainData(selectedDomain)
-      }
-      setIngestStatus(formatIngestStatus(res.run ?? res))
+      setIngestStatus(res.message ?? 'Mailbox sync started. New results will appear automatically.', null)
     } catch (e) {
+      ingestRunning = false
       setIngestStatus(`Ingest failed: ${e.message}`)
     } finally {
       await loadIngestState()
+    }
+  }
+
+  async function handleStopIngest() {
+    if (!ingestRunning || stopBusy) return
+
+    stopBusy = true
+    try {
+      const res = await stopIngest()
+      stopRequested = true
+      setIngestStatus(res.message ?? 'Mailbox sync stop requested. Waiting for the current message to finish.', null)
+    } catch (e) {
+      setIngestStatus(`Unable to stop mailbox sync: ${e.message}`)
+    } finally {
+      stopBusy = false
+      await loadIngestState()
+    }
+  }
+
+  async function handleResetDatabase() {
+    if (resetBusy || ingestRunning) return
+
+    const confirmed = window.confirm(
+      'Empty the database? This removes all imported reports, message history, and ingest runs.'
+    )
+    if (!confirmed) {
+      return
+    }
+
+    resetBusy = true
+    error = null
+
+    try {
+      const res = await resetDatabase()
+      clearSelectedDomain()
+      summary = null
+      sources = []
+      failures = []
+      trend = []
+      ingestRuns = []
+      lastCompletedIngest = null
+      await loadDomains()
+      await loadIngestState()
+      setIngestStatus(res.message ?? 'Database emptied.')
+    } catch (e) {
+      setIngestStatus(`Unable to empty the database: ${e.message}`)
+    } finally {
+      resetBusy = false
     }
   }
 </script>
@@ -251,17 +309,41 @@
           />
         </div>
       {/if}
-      <button
-        onclick={handleIngest}
-        class="ingest-btn"
-        disabled={ingestRunning}
-        aria-busy={ingestRunning}
-      >
-        {#if ingestRunning}
-          <span class="button-spinner" aria-hidden="true"></span>
-        {/if}
-        {ingestRunning ? 'Ingesting…' : 'Ingest'}
-      </button>
+      <div class="action-group">
+        <button
+          onclick={handleIngest}
+          class="action-btn primary-btn"
+          disabled={ingestRunning}
+          aria-busy={ingestRunning && !stopRequested}
+        >
+          {#if ingestRunning && !stopRequested}
+            <span class="button-spinner" aria-hidden="true"></span>
+          {/if}
+          {ingestRunning ? 'Sync running' : 'Start sync'}
+        </button>
+        <button
+          onclick={handleStopIngest}
+          class="action-btn secondary-btn"
+          disabled={!ingestRunning || stopBusy}
+          aria-busy={stopBusy}
+        >
+          {#if stopBusy}
+            <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
+          {/if}
+          {stopRequested ? 'Stopping…' : 'Stop sync'}
+        </button>
+        <button
+          onclick={handleResetDatabase}
+          class="action-btn danger-btn"
+          disabled={ingestRunning || resetBusy}
+          aria-busy={resetBusy}
+        >
+          {#if resetBusy}
+            <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
+          {/if}
+          Empty database
+        </button>
+      </div>
     </div>
   </header>
 
@@ -444,27 +526,58 @@
     opacity: 1;
   }
 
-  .ingest-btn {
+  .action-group {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+
+  .action-btn {
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
     padding: 0.4rem 1rem;
-    border-radius: 6px;
-    border: none;
-    background: #3b82f6;
-    color: #fff;
+    border-radius: 10px;
+    border: 1px solid transparent;
     font-size: 0.9rem;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
-    transition: background 0.15s;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
 
-  .ingest-btn:hover {
+  .primary-btn {
+    background: #3b82f6;
+    color: #fff;
+  }
+
+  .primary-btn:hover {
     background: #2563eb;
   }
 
-  .ingest-btn:disabled {
+  .secondary-btn {
+    background: #e2e8f0;
+    border-color: #cbd5e1;
+    color: #1e293b;
+  }
+
+  .secondary-btn:hover {
+    background: #cbd5e1;
+  }
+
+  .danger-btn {
+    background: #fff1f2;
+    border-color: #fecdd3;
+    color: #be123c;
+  }
+
+  .danger-btn:hover {
+    background: #ffe4e6;
+  }
+
+  .action-btn:disabled {
     background: #94a3b8;
+    border-color: #94a3b8;
+    color: #e2e8f0;
     cursor: wait;
   }
 
@@ -475,6 +588,11 @@
     border: 2px solid rgba(255, 255, 255, 0.35);
     border-top-color: #fff;
     animation: spin 0.8s linear infinite;
+  }
+
+  .subtle-spinner {
+    border-color: rgba(15, 23, 42, 0.18);
+    border-top-color: currentColor;
   }
 
   .toast {
@@ -517,11 +635,17 @@
       align-items: stretch;
     }
 
+    .action-group {
+      width: 100%;
+      flex-direction: column;
+      align-items: stretch;
+    }
+
     .domain-picker {
       width: 100%;
     }
 
-    .ingest-btn {
+    .action-btn {
       justify-content: center;
     }
   }

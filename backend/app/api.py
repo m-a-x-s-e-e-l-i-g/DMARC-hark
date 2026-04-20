@@ -12,9 +12,12 @@ from app.database import (
     get_domain_summary,
     get_failure_trend,
     get_latest_ingest_run,
+    get_running_ingest_run,
     has_running_ingest_run,
+    reset_database,
     update_ingest_run,
 )
+from app.ingest import is_ingest_running, request_ingest_stop, start_ingest_job
 
 api = Blueprint("api", __name__)
 
@@ -53,8 +56,14 @@ def domain_summary(domain):
         total = data["total_count"] or 0
         pass_count = data["pass_count"] or 0
         fail_count = data["fail_count"] or 0
-        spf_pass = data["spf_pass"] or 0
-        dkim_pass = data["dkim_pass"] or 0
+        spf_aligned = data["spf_aligned_count"] or 0
+        dkim_aligned = data["dkim_aligned_count"] or 0
+        spf_auth_pass = data["spf_auth_pass_count"] or 0
+        dkim_auth_pass = data["dkim_auth_pass_count"] or 0
+        reject_count = data["reject_count"] or 0
+        quarantine_count = data["quarantine_count"] or 0
+        none_count = data["none_count"] or 0
+        protected_count = reject_count + quarantine_count
 
         return jsonify({
             "domain": domain,
@@ -62,10 +71,22 @@ def domain_summary(domain):
             "pass_count": pass_count,
             "fail_count": fail_count,
             "pass_rate": round(pass_count / total * 100, 2) if total else 0,
-            "spf_pass": spf_pass,
-            "dkim_pass": dkim_pass,
-            "spf_pass_rate": round(spf_pass / total * 100, 2) if total else 0,
-            "dkim_pass_rate": round(dkim_pass / total * 100, 2) if total else 0,
+            "fail_rate": round(fail_count / total * 100, 2) if total else 0,
+            "spf_aligned_count": spf_aligned,
+            "dkim_aligned_count": dkim_aligned,
+            "spf_aligned_rate": round(spf_aligned / total * 100, 2) if total else 0,
+            "dkim_aligned_rate": round(dkim_aligned / total * 100, 2) if total else 0,
+            "spf_auth_pass_count": spf_auth_pass,
+            "dkim_auth_pass_count": dkim_auth_pass,
+            "spf_auth_pass_rate": round(spf_auth_pass / total * 100, 2) if total else 0,
+            "dkim_auth_pass_rate": round(dkim_auth_pass / total * 100, 2) if total else 0,
+            "reject_count": reject_count,
+            "quarantine_count": quarantine_count,
+            "none_count": none_count,
+            "protected_count": protected_count,
+            "protected_rate": round(protected_count / total * 100, 2) if total else 0,
+            "failing_source_count": data.get("failing_source_count") or 0,
+            "policy": data.get("policy") or {},
             "report_count": data["report_count"] or 0,
         })
     finally:
@@ -101,8 +122,6 @@ def domain_trend(domain):
 
 @api_route("/ingest", methods=["POST"])
 def ingest():
-    from app.ingest import ingest_emails
-
     required = ("IMAP_HOST", "IMAP_USER", "IMAP_PASS")
     missing = [k for k in required if not os.environ.get(k)]
     if missing:
@@ -119,7 +138,7 @@ def ingest():
     conn = _db()
 
     try:
-        if has_running_ingest_run(conn):
+        if has_running_ingest_run(conn) or is_ingest_running():
             return jsonify({"error": "An ingest run is already in progress"}), 409
 
         run_id = create_ingest_run(conn, {
@@ -127,32 +146,73 @@ def ingest():
             "imap_folder": config["IMAP_FOLDER"],
         })
 
-        try:
-            stats = ingest_emails(config, db_path)
-            run_status = "completed_with_errors" if stats.get("errors") else "completed"
-            update_ingest_run(conn, run_id, {
-                "status": run_status,
-                "fetched": stats.get("fetched", 0),
-                "imported": stats.get("imported", 0),
-                "skipped": stats.get("skipped", 0),
-                "errors": stats.get("errors", 0),
-                "error_message": None,
-            })
-        except Exception as exc:
+        if not start_ingest_job(config, db_path, run_id):
             update_ingest_run(conn, run_id, {
                 "status": "failed",
                 "fetched": 0,
                 "imported": 0,
                 "skipped": 0,
                 "errors": 1,
-                "error_message": str(exc),
+                "error_message": "Unable to start background mailbox sync",
             })
-            raise
+            return jsonify({"error": "Unable to start background mailbox sync"}), 500
 
         latest_run = get_latest_ingest_run(conn)
         return jsonify({
-            **stats,
             "run": latest_run,
+            "started": True,
+            "message": "Mailbox sync started",
+        }), 202
+    finally:
+        conn.close()
+
+
+@api_route("/ingest/stop", methods=["POST"])
+def ingest_stop():
+    conn = _db()
+    try:
+        running_run = get_running_ingest_run(conn)
+        live_worker = is_ingest_running()
+
+        if not (running_run or live_worker):
+            return jsonify({"error": "No ingest run is currently active"}), 409
+
+        if request_ingest_stop():
+            return jsonify({
+                "stopping": True,
+                "message": "Mailbox sync stop requested",
+            })
+
+        if running_run:
+            update_ingest_run(conn, running_run["id"], {
+                "status": "cancelled",
+                "fetched": running_run.get("fetched", 0),
+                "imported": running_run.get("imported", 0),
+                "skipped": running_run.get("skipped", 0),
+                "errors": running_run.get("errors", 0),
+                "error_message": "Mailbox sync stop requested after worker had already finished",
+            })
+            return jsonify({
+                "stopping": False,
+                "message": "Mailbox sync was already finishing, and has been marked as stopped",
+            })
+
+        return jsonify({"error": "Unable to stop ingest right now"}), 409
+    finally:
+        conn.close()
+
+
+@api_route("/database/reset", methods=["POST"])
+def database_reset():
+    conn = _db()
+    try:
+        if has_running_ingest_run(conn) or is_ingest_running():
+            return jsonify({"error": "Stop mailbox sync before emptying the database"}), 409
+
+        reset_database(conn)
+        return jsonify({
+            "reset": True,
+            "message": "Database emptied",
         })
     finally:
         conn.close()
@@ -167,13 +227,13 @@ def ingest_status():
         last_completed_run = next(
             (
                 run for run in runs
-                if run["status"] in {"completed", "completed_with_errors", "failed"}
+                if run["status"] in {"completed", "completed_with_errors", "failed", "cancelled"}
             ),
             None,
         )
 
         return jsonify({
-            "running": any(run["status"] == "running" for run in runs),
+            "running": is_ingest_running() or any(run["status"] == "running" for run in runs),
             "last_run": last_run,
             "last_completed_run": last_completed_run,
             "runs": runs,

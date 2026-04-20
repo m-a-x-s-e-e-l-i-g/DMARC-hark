@@ -14,6 +14,10 @@ def _int(element, path, default=0):
         return default
 
 
+def _first(element, path):
+    return element.find(path) if element is not None else None
+
+
 def parse_dmarc_xml(xml_bytes):
     root = ET.fromstring(xml_bytes)
 
@@ -42,14 +46,17 @@ def parse_dmarc_xml(xml_bytes):
         evaluated = row.find("policy_evaluated") if row is not None else None
         identifiers = record.find("identifiers")
         auth = record.find("auth_results")
+        auth_dkim_node = _first(auth, "dkim")
+        auth_spf_node = _first(auth, "spf")
+        reason = _first(evaluated, "reason")
 
         # Evaluated results (DMARC policy outcome)
         eval_dkim = _text(evaluated, "dkim") if evaluated is not None else "fail"
         eval_spf = _text(evaluated, "spf") if evaluated is not None else "fail"
 
         # Auth results (raw authentication)
-        auth_dkim = _text(auth, "dkim/result") if auth is not None else "fail"
-        auth_spf = _text(auth, "spf/result") if auth is not None else "fail"
+        auth_dkim = _text(auth_dkim_node, "result") if auth_dkim_node is not None else "fail"
+        auth_spf = _text(auth_spf_node, "result") if auth_spf_node is not None else "fail"
 
         # policy_evaluated dkim/spf fields ARE the DMARC alignment results per RFC 7489
         dkim_alignment = eval_dkim
@@ -59,11 +66,18 @@ def parse_dmarc_xml(xml_bytes):
             "source_ip": _text(row, "source_ip") if row is not None else "",
             "count": _int(row, "count", 1) if row is not None else 1,
             "disposition": _text(evaluated, "disposition") if evaluated is not None else "none",
-            "dkim_result": eval_dkim,
+            "dkim_result": auth_dkim,
             "dkim_alignment": dkim_alignment,
-            "spf_result": eval_spf,
+            "spf_result": auth_spf,
             "spf_alignment": spf_alignment,
+            "dkim_domain": _text(auth_dkim_node, "domain") if auth_dkim_node is not None else "",
+            "dkim_selector": _text(auth_dkim_node, "selector") if auth_dkim_node is not None else "",
+            "spf_domain": _text(auth_spf_node, "domain") if auth_spf_node is not None else "",
             "header_from": _text(identifiers, "header_from") if identifiers is not None else "",
+            "envelope_from": _text(identifiers, "envelope_from") if identifiers is not None else "",
+            "envelope_to": _text(identifiers, "envelope_to") if identifiers is not None else "",
+            "override_reason_type": _text(reason, "type") if reason is not None else "",
+            "override_reason_comment": _text(reason, "comment") if reason is not None else "",
         })
 
     return {

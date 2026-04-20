@@ -9,10 +9,10 @@ Ingests DMARC aggregate reports from an email inbox and turns them into clear, a
 ## Features
 
 - **IMAP ingestion** – connects to any IMAP mailbox, fetches unseen emails and extracts DMARC report attachments (`.xml`, `.xml.gz`, `.zip`)
-- **DMARC parsing** – extracts policy domain, source IP, count, disposition, SPF/DKIM result & alignment, and date range from every record
+- **DMARC parsing** – extracts published policy, source IP, count, disposition, SPF/DKIM auth results, alignment results, envelope identifiers, and override reasons from every record
 - **SQLite storage** – flat `reports` + `records` tables, zero-config
 - **Ingest run tracking** – each mailbox sync is recorded with status, timestamps, and import stats
-- **REST API** – minimal Flask API with domain summaries, source breakdowns, failure lists, and trend data
+- **REST API** – minimal Flask API with domain summaries, source breakdowns, failure lists, trend data, and plain-language risk signals
 - **Svelte 5 dashboard** – domain selector, summary cards, charts (doughnut + time series), sources table, failures table with suspicious IP highlighting
 
 ---
@@ -112,7 +112,7 @@ Copy `backend/.env.example` to `backend/.env` and set:
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/domains` | List all domains with report counts |
-| `GET` | `/domain/<domain>/summary` | Pass/fail rates, SPF/DKIM stats |
+| `GET` | `/domain/<domain>/summary` | DMARC pass/fail rates, alignment and auth stats, policy coverage, and latest published policy |
 | `GET` | `/domain/<domain>/sources` | Sending IPs with per-IP stats |
 | `GET` | `/domain/<domain>/failures` | Records with failures, sorted newest-first |
 | `GET` | `/domain/<domain>/trend` | Daily fail/total counts for charting |
@@ -132,7 +132,7 @@ python tests/test_parser.py
 
 ## Dashboard overview
 
-- **Summary cards** – pass rate, fail rate, SPF pass rate, DKIM pass rate, total messages, report count
+- **Summary cards** – DMARC pass rate, fail rate, policy protection coverage, risky source count, total messages, and report count
 - **Doughnut chart** – pass vs fail distribution
 - **Line chart** – failure trend over time
 - **Sources table** – all sending IPs, highlighted orange if failures detected, ⚠️ badge for suspicious sources

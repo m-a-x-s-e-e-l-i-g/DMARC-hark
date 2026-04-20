@@ -5,6 +5,7 @@
     running: 'Running',
     completed: 'Completed',
     completed_with_errors: 'Completed with errors',
+    cancelled: 'Stopped',
     failed: 'Failed'
   }
 
@@ -241,6 +242,11 @@
   .run-status.failed {
     background: #fee2e2;
     color: #b91c1c;
+  }
+
+  .run-status.cancelled {
+    background: #e0f2fe;
+    color: #0369a1;
   }
 
   .results-cell {
