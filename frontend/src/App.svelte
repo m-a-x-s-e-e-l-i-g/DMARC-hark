@@ -31,6 +31,7 @@
   let ingestPollTimer = null
   let preferredDomain = ''
   let lastLoadedDomain = ''
+  let liveRefreshBusy = false
 
   onMount(async () => {
     preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
@@ -52,7 +53,7 @@
     }
   })
 
-  async function loadDomains() {
+  async function loadDomains({ background = false } = {}) {
     try {
       const data = await getDomains()
       const nextDomains = (Array.isArray(data) ? data : data.domains ?? []).map((d) =>
@@ -78,6 +79,9 @@
 
       setSelectedDomain(nextSelectedDomain)
     } catch (e) {
+      if (background) {
+        return
+      }
       error = `Failed to load domains: ${e.message}`
     }
   }
@@ -101,9 +105,12 @@
     }
   }
 
-  async function loadDomainData(domain) {
-    loading = true
-    error = null
+  async function loadDomainData(domain, { background = false } = {}) {
+    if (!background) {
+      loading = true
+      error = null
+    }
+
     try {
       const [sum, src, fail, tnd] = await Promise.all([
         getDomainSummary(domain),
@@ -116,9 +123,31 @@
       failures = fail.failures ?? fail ?? []
       trend = tnd.trend ?? tnd ?? []
     } catch (e) {
+      if (background) {
+        return
+      }
       error = `Failed to load data: ${e.message}`
     } finally {
-      loading = false
+      if (!background) {
+        loading = false
+      }
+    }
+  }
+
+  async function refreshVisibleData() {
+    if (liveRefreshBusy) {
+      return
+    }
+
+    liveRefreshBusy = true
+    try {
+      await loadDomains({ background: true })
+
+      if (selectedDomain && domains.includes(selectedDomain)) {
+        await loadDomainData(selectedDomain, { background: true })
+      }
+    } finally {
+      liveRefreshBusy = false
     }
   }
 
@@ -154,6 +183,8 @@
         stopRequested = false
         setIngestStatus('Mailbox sync is running. New results will appear automatically.', null)
       }
+
+      await refreshVisibleData()
 
       if (wasRunning && !backendRunning) {
         stopRequested = false
