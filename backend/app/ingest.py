@@ -43,6 +43,7 @@ def ingest_emails(config, db_path):
     stats = {"fetched": 0, "imported": 0, "skipped": 0, "errors": 0}
 
     conn = init_db(db_path)
+    mail = None
 
     try:
         mail = imaplib.IMAP4_SSL(host, port)
@@ -126,11 +127,14 @@ def ingest_emails(config, db_path):
             except Exception:
                 stats["errors"] += 1
 
-        mail.logout()
-
     except Exception:
         stats["errors"] += 1
     finally:
+        if mail is not None:
+            try:
+                mail.logout()
+            except Exception:
+                pass
         conn.close()
 
     return stats

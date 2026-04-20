@@ -51,9 +51,9 @@ def parse_dmarc_xml(xml_bytes):
         auth_dkim = _text(auth, "dkim/result") if auth is not None else "fail"
         auth_spf = _text(auth, "spf/result") if auth is not None else "fail"
 
-        # Alignment: policy outcome vs raw auth result
-        dkim_alignment = "pass" if eval_dkim == "pass" and auth_dkim == "pass" else "fail"
-        spf_alignment = "pass" if eval_spf == "pass" and auth_spf == "pass" else "fail"
+        # policy_evaluated dkim/spf fields ARE the DMARC alignment results per RFC 7489
+        dkim_alignment = eval_dkim
+        spf_alignment = eval_spf
 
         records.append({
             "source_ip": _text(row, "source_ip") if row is not None else "",
