@@ -18,7 +18,8 @@ def create_app():
 
     CORS(app)
 
-    init_db(db_path)
+    conn = init_db(db_path)
+    conn.close()
 
     app.register_blueprint(api)
 

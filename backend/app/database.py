@@ -31,6 +31,19 @@ def init_db(db_path):
             spf_alignment   TEXT,
             header_from     TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS ingest_runs (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            status          TEXT NOT NULL,
+            imap_folder     TEXT,
+            fetched         INTEGER DEFAULT 0,
+            imported        INTEGER DEFAULT 0,
+            skipped         INTEGER DEFAULT 0,
+            errors          INTEGER DEFAULT 0,
+            error_message   TEXT,
+            started_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+            finished_at     DATETIME
+        );
     """)
     conn.commit()
     return conn
@@ -180,3 +193,80 @@ def get_failure_trend(conn, domain):
         (domain,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def create_ingest_run(conn, data):
+    cursor = conn.execute(
+        """
+        INSERT INTO ingest_runs (status, imap_folder)
+        VALUES (:status, :imap_folder)
+        """,
+        data,
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def update_ingest_run(conn, run_id, data):
+    conn.execute(
+        """
+        UPDATE ingest_runs
+        SET
+            status = :status,
+            fetched = :fetched,
+            imported = :imported,
+            skipped = :skipped,
+            errors = :errors,
+            error_message = :error_message,
+            finished_at = CURRENT_TIMESTAMP
+        WHERE id = :id
+        """,
+        {
+            "id": run_id,
+            "status": data.get("status", "completed"),
+            "fetched": data.get("fetched", 0),
+            "imported": data.get("imported", 0),
+            "skipped": data.get("skipped", 0),
+            "errors": data.get("errors", 0),
+            "error_message": data.get("error_message"),
+        },
+    )
+    conn.commit()
+
+
+def get_latest_ingest_run(conn):
+    row = conn.execute(
+        """
+        SELECT *
+        FROM ingest_runs
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_ingest_runs(conn, limit=10):
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM ingest_runs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def has_running_ingest_run(conn):
+    row = conn.execute(
+        """
+        SELECT id
+        FROM ingest_runs
+        WHERE status = 'running'
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return row is not None

@@ -11,6 +11,7 @@ Ingests DMARC aggregate reports from an email inbox and turns them into clear, a
 - **IMAP ingestion** – connects to any IMAP mailbox, fetches unseen emails and extracts DMARC report attachments (`.xml`, `.xml.gz`, `.zip`)
 - **DMARC parsing** – extracts policy domain, source IP, count, disposition, SPF/DKIM result & alignment, and date range from every record
 - **SQLite storage** – flat `reports` + `records` tables, zero-config
+- **Ingest run tracking** – each mailbox sync is recorded with status, timestamps, and import stats
 - **REST API** – minimal Flask API with domain summaries, source breakdowns, failure lists, and trend data
 - **Svelte 5 dashboard** – domain selector, summary cards, charts (doughnut + time series), sources table, failures table with suspicious IP highlighting
 
@@ -79,6 +80,16 @@ npm run build      # production build → dist/
 
 Open **http://localhost:5173** in your browser.
 
+### 3 – Start both from the repo root
+
+On Windows, you can launch both services from the root folder:
+
+```powershell
+./start.ps1
+```
+
+That opens one terminal for the Flask backend and one for the Vite frontend.
+
 ---
 
 ## Environment variables
@@ -106,6 +117,7 @@ Copy `backend/.env.example` to `backend/.env` and set:
 | `GET` | `/domain/<domain>/failures` | Records with failures, sorted newest-first |
 | `GET` | `/domain/<domain>/trend` | Daily fail/total counts for charting |
 | `POST` | `/ingest` | Trigger IMAP fetch and import |
+| `GET` | `/ingest/status` | Current ingest state plus recent ingest history |
 
 ---
 

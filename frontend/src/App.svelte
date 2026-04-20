@@ -1,11 +1,15 @@
 <script>
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
+  import Svelecte from 'svelecte'
   import { getDomains, getDomainSummary, getDomainSources, getDomainFailures,
-           getDomainTrend, triggerIngest } from './lib/api.js'
+           getDomainTrend, getIngestStatus, triggerIngest } from './lib/api.js'
   import SummaryCards from './lib/SummaryCards.svelte'
   import Charts from './lib/Charts.svelte'
   import SourcesTable from './lib/SourcesTable.svelte'
   import FailuresTable from './lib/FailuresTable.svelte'
+  import IngestHistory from './lib/IngestHistory.svelte'
+
+  const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -16,25 +20,82 @@
   let loading = $state(false)
   let error = $state(null)
   let ingestStatus = $state(null)
+  let ingestRunning = $state(false)
+  let ingestRuns = $state([])
+  let lastCompletedIngest = $state(null)
+  let ingestStatusTimer = null
+  let ingestPollTimer = null
+  let preferredDomain = ''
+  let lastLoadedDomain = ''
 
   onMount(async () => {
-    try {
-      const data = await getDomains()
-      domains = (Array.isArray(data) ? data : data.domains ?? []).map((d) =>
-        typeof d === 'string' ? d : d.domain
-      )
-      if (domains.length > 0) {
-        selectedDomain = domains[0]
-      }
-    } catch (e) {
-      error = `Failed to load domains: ${e.message}`
+    preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
+    await Promise.all([loadDomains(), loadIngestState()])
+    if (selectedDomain) {
+      await loadDomainData(selectedDomain)
+    }
+
+    refreshIngestPolling()
+  })
+
+  onDestroy(() => {
+    if (ingestStatusTimer) {
+      clearTimeout(ingestStatusTimer)
+    }
+
+    if (ingestPollTimer) {
+      clearInterval(ingestPollTimer)
     }
   })
 
-  $effect(() => {
-    if (!selectedDomain) return
-    loadDomainData(selectedDomain)
-  })
+  async function loadDomains() {
+    try {
+      const data = await getDomains()
+      const nextDomains = (Array.isArray(data) ? data : data.domains ?? []).map((d) =>
+        typeof d === 'string' ? d : d.domain
+      )
+
+      domains = nextDomains
+
+      if (domains.length === 0) {
+        clearSelectedDomain()
+        summary = null
+        sources = []
+        failures = []
+        trend = []
+        return
+      }
+
+      const nextSelectedDomain = domains.includes(selectedDomain)
+        ? selectedDomain
+        : domains.includes(preferredDomain)
+          ? preferredDomain
+          : domains[0]
+
+      setSelectedDomain(nextSelectedDomain)
+    } catch (e) {
+      error = `Failed to load domains: ${e.message}`
+    }
+  }
+
+  function setSelectedDomain(domain, { persist = true } = {}) {
+    selectedDomain = domain
+    preferredDomain = domain
+
+    if (persist && typeof window !== 'undefined') {
+      window.localStorage.setItem(DOMAIN_STORAGE_KEY, domain)
+    }
+  }
+
+  function clearSelectedDomain() {
+    selectedDomain = ''
+    preferredDomain = ''
+    lastLoadedDomain = ''
+
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(DOMAIN_STORAGE_KEY)
+    }
+  }
 
   async function loadDomainData(domain) {
     loading = true
@@ -57,16 +118,116 @@
     }
   }
 
+  $effect(() => {
+    if (!selectedDomain) {
+      return
+    }
+
+    if (selectedDomain === lastLoadedDomain) {
+      return
+    }
+
+    if (!domains.includes(selectedDomain)) {
+      return
+    }
+
+    lastLoadedDomain = selectedDomain
+    setSelectedDomain(selectedDomain)
+    loadDomainData(selectedDomain)
+  })
+
+  async function loadIngestState() {
+    try {
+      const data = await getIngestStatus()
+      const backendRunning = Boolean(data.running)
+      const wasRunning = ingestRunning
+
+      ingestRuns = data.runs ?? []
+      lastCompletedIngest = data.last_completed_run ?? null
+      ingestRunning = backendRunning
+
+      if (!wasRunning && backendRunning) {
+        setIngestStatus('Mailbox sync is running. New results will appear automatically.', null)
+      }
+
+      if (wasRunning && !backendRunning) {
+        const latestRun = data.last_completed_run ?? data.last_run
+        if (latestRun) {
+          setIngestStatus(formatIngestStatus(latestRun))
+        }
+        await loadDomains()
+        if (selectedDomain) {
+          await loadDomainData(selectedDomain)
+        }
+      }
+
+      refreshIngestPolling()
+    } catch (e) {
+      error = `Failed to load ingest status: ${e.message}`
+    }
+  }
+
+  function setIngestStatus(message, timeout = 6000) {
+    ingestStatus = message
+    if (ingestStatusTimer) {
+      clearTimeout(ingestStatusTimer)
+    }
+    if (timeout !== null) {
+      ingestStatusTimer = setTimeout(() => {
+        ingestStatus = null
+        ingestStatusTimer = null
+      }, timeout)
+    }
+  }
+
+  function refreshIngestPolling() {
+    if (ingestPollTimer) {
+      clearInterval(ingestPollTimer)
+    }
+
+    ingestPollTimer = setInterval(() => {
+      loadIngestState()
+    }, ingestRunning ? 2000 : 15000)
+  }
+
+  function formatIngestStatus(stats) {
+    if (!stats || typeof stats !== 'object') {
+      return 'Ingest complete.'
+    }
+
+    const parts = []
+
+    if (typeof stats.fetched === 'number') parts.push(`${stats.fetched} fetched`)
+    if (typeof stats.imported === 'number') parts.push(`${stats.imported} imported`)
+    if (typeof stats.skipped === 'number') parts.push(`${stats.skipped} skipped`)
+    if (typeof stats.errors === 'number') parts.push(`${stats.errors} errors`)
+
+    return parts.length > 0
+      ? `Ingest complete: ${parts.join(', ')}.`
+      : 'Ingest complete.'
+  }
+
   async function handleIngest() {
-    ingestStatus = 'Running…'
+    if (ingestRunning) return
+
+    ingestRunning = true
+    refreshIngestPolling()
+    setIngestStatus('Checking the mailbox and importing reports…', null)
+
     try {
       const res = await triggerIngest()
-      ingestStatus = res.message ?? 'Ingest complete'
-      if (selectedDomain) await loadDomainData(selectedDomain)
+      ingestRuns = res.run ? [res.run, ...ingestRuns.filter((run) => run.id !== res.run.id)] : ingestRuns
+      lastCompletedIngest = res.run ?? lastCompletedIngest
+      await loadDomains()
+      if (selectedDomain) {
+        await loadDomainData(selectedDomain)
+      }
+      setIngestStatus(formatIngestStatus(res.run ?? res))
     } catch (e) {
-      ingestStatus = `Ingest failed: ${e.message}`
+      setIngestStatus(`Ingest failed: ${e.message}`)
+    } finally {
+      await loadIngestState()
     }
-    setTimeout(() => { ingestStatus = null }, 4000)
   }
 </script>
 
@@ -78,13 +239,28 @@
     </div>
     <div class="controls">
       {#if domains.length > 0}
-        <select bind:value={selectedDomain}>
-          {#each domains as d}
-            <option value={d}>{d}</option>
-          {/each}
-        </select>
+        <div class="domain-picker">
+          <Svelecte
+            options={domains}
+            bind:value={selectedDomain}
+            class="domain-select"
+            placeholder="Search domain"
+            searchable={true}
+            clearable={false}
+          />
+        </div>
       {/if}
-      <button onclick={handleIngest} class="ingest-btn">Ingest</button>
+      <button
+        onclick={handleIngest}
+        class="ingest-btn"
+        disabled={ingestRunning}
+        aria-busy={ingestRunning}
+      >
+        {#if ingestRunning}
+          <span class="button-spinner" aria-hidden="true"></span>
+        {/if}
+        {ingestRunning ? 'Ingesting…' : 'Ingest'}
+      </button>
     </div>
   </header>
 
@@ -95,6 +271,12 @@
   {#if error}
     <div class="error-banner">{error}</div>
   {/if}
+
+  <IngestHistory
+    runs={ingestRuns}
+    lastCompletedRun={lastCompletedIngest}
+    {ingestRunning}
+  />
 
   {#if loading}
     <div class="loading">Loading…</div>
@@ -165,23 +347,105 @@
     gap: 0.75rem;
   }
 
-  select {
-    padding: 0.4rem 0.75rem;
-    border-radius: 6px;
-    border: 1px solid #475569;
-    background: #334155;
-    color: #fff;
-    font-size: 0.9rem;
-    cursor: pointer;
-    outline: none;
-    min-width: 180px;
+  .domain-picker {
+    min-width: 220px;
   }
 
-  select:focus {
-    border-color: #94a3b8;
+  :global(.svelecte.domain-select) {
+    --sv-control-bg: #ffffff;
+    --sv-border: 1px solid #cbd5e1;
+    --sv-border-radius: 10px;
+    --sv-general-padding: 6px;
+    --sv-item-selected-bg: #dbeafe;
+    --sv-item-btn-bg: #dbeafe;
+    --sv-item-btn-bg-hover: #bfdbfe;
+    --sv-item-btn-color: #1d4ed8;
+    --sv-item-btn-color-hover: #1e40af;
+    --sv-placeholder-color: #64748b;
+    --sv-icon-color: #475569;
+    --sv-icon-color-hover: #0f172a;
+    --sv-dropdown-bg: #ffffff;
+    --sv-dropdown-border: 1px solid #cbd5e1;
+    --sv-dropdown-shadow: 0 16px 36px rgba(15, 23, 42, 0.18);
+    --sv-dropdown-active-bg: #eff6ff;
+    --sv-dropdown-selected-bg: #2563eb;
+    min-width: 220px;
+  }
+
+  :global(.domain-select .sv-control) {
+    color: #0f172a;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  }
+
+  :global(.domain-select .sv-control:focus-within) {
+    border-color: #60a5fa;
+    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.28);
+  }
+
+  :global(.domain-select .sv-control--selection),
+  :global(.domain-select .sv-item--wrap.in-selection),
+  :global(.domain-select .sv-item--content),
+  :global(.domain-select input) {
+    color: #0f172a;
+    font-weight: 500;
+  }
+
+  :global(.domain-select input::placeholder) {
+    color: #64748b;
+    opacity: 1;
+  }
+
+  :global(.domain-select .sv_dropdown) {
+    color: #0f172a;
+  }
+
+  :global(.domain-select .sv-dropdown-scroll.has-items) {
+    padding: 6px;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown) {
+    color: #0f172a;
+    border-radius: 8px;
+    padding: 0.5rem 0.7rem;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown .sv-item--content) {
+    color: inherit;
+    font-weight: 500;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown:hover),
+  :global(.domain-select .sv-item--wrap.in-dropdown.sv-dd-item-active) {
+    color: #0f172a;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected) {
+    background: #1d4ed8;
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active) {
+    background: #1e40af;
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected .sv-item--content),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover .sv-item--content),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active .sv-item--content) {
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-disabled) {
+    color: #94a3b8;
+    opacity: 1;
   }
 
   .ingest-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
     padding: 0.4rem 1rem;
     border-radius: 6px;
     border: none;
@@ -195,6 +459,20 @@
 
   .ingest-btn:hover {
     background: #2563eb;
+  }
+
+  .ingest-btn:disabled {
+    background: #94a3b8;
+    cursor: wait;
+  }
+
+  .button-spinner {
+    width: 0.9rem;
+    height: 0.9rem;
+    border-radius: 999px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    animation: spin 0.8s linear infinite;
   }
 
   .toast {
@@ -226,8 +504,34 @@
     color: #94a3b8;
   }
 
+  @media (max-width: 720px) {
+    header {
+      align-items: stretch;
+      gap: 0.85rem;
+    }
+
+    .controls {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .domain-picker {
+      width: 100%;
+    }
+
+    .ingest-btn {
+      justify-content: center;
+    }
+  }
+
   /* Section spacing above cards */
   :global(.cards) {
     margin-top: 1.25rem;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

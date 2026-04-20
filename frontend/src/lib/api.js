@@ -25,3 +25,6 @@ export const getDomainTrend = (domain) =>
 
 export const triggerIngest = () =>
   request('/ingest', { method: 'POST' })
+
+export const getIngestStatus = () =>
+  request('/ingest/status')
