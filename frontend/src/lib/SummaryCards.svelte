@@ -6,7 +6,7 @@
 
   // fail_rate is derived from pass_rate since the backend only returns pass_rate
   const failRate = $derived(
-    summary?.pass_rate != null ? (100 - Number(summary.pass_rate)).toFixed(1) + '%' : '—'
+    summary?.pass_rate != null ? pct(100 - Number(summary.pass_rate)) : '—'
   )
 </script>
 
