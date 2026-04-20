@@ -10,44 +10,12 @@
 
   let { summary, trend } = $props()
 
-  let pieCanvas = $state(null)
   let lineCanvas = $state(null)
-  let pieChart = null
   let lineChart = null
 
   function destroyCharts() {
-    if (pieChart) { pieChart.destroy(); pieChart = null }
     if (lineChart) { lineChart.destroy(); lineChart = null }
   }
-
-  $effect(() => {
-    if (!pieCanvas || !summary) return
-    if (pieChart) pieChart.destroy()
-
-    const pass = summary.pass_count ?? 0
-    const fail = summary.fail_count ?? 0
-
-    pieChart = new Chart(pieCanvas, {
-      type: 'doughnut',
-      data: {
-        labels: ['Pass', 'Fail'],
-        datasets: [{
-          data: [pass, fail],
-          backgroundColor: ['#16a34a', '#dc2626'],
-          borderWidth: 2,
-          borderColor: '#fff'
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { position: 'bottom' },
-          title: { display: true, text: 'Pass vs Fail' }
-        }
-      }
-    })
-  })
 
   $effect(() => {
     if (!lineCanvas || !trend || trend.length === 0) return
@@ -60,45 +28,65 @@
       data: {
         labels: sorted.map((d) => d.date),
         datasets: [{
-          label: 'Failures',
+          label: 'Messages with failures',
           data: sorted.map((d) => d.fail_count),
           borderColor: '#dc2626',
           backgroundColor: 'rgba(220,38,38,0.1)',
           fill: true,
           tension: 0.3,
-          pointRadius: 3
+          pointRadius: 2,
+          pointHoverRadius: 4
         }]
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
-          legend: { position: 'bottom' },
-          title: { display: true, text: 'Failures Over Time' }
+          legend: { display: false },
+          title: { display: false }
         },
         scales: {
-          y: { beginAtZero: true, ticks: { precision: 0 } }
+          x: {
+            grid: { display: false },
+            ticks: { color: '#64748b' }
+          },
+          y: {
+            beginAtZero: true,
+            ticks: { precision: 0, color: '#64748b' },
+            grid: { color: '#e2e8f0' }
+          }
         }
       }
     })
   })
 
   onDestroy(destroyCharts)
+
+  const totalMessages = $derived(summary?.total_count ?? 0)
+  const failCount = $derived(summary?.fail_count ?? 0)
+  const failRate = $derived(totalMessages ? (failCount / totalMessages) * 100 : 0)
+
+  function formatPercent(value) {
+    return `${Number(value ?? 0).toFixed(1)}%`
+  }
 </script>
 
 <div class="charts">
-  <div class="chart-box">
-    {#if summary}
-      <canvas bind:this={pieCanvas}></canvas>
+  <div class="chart-box narrative-box">
+    <p class="eyebrow">Trend</p>
+    <h2>Failure pattern over time</h2>
+    {#if summary && totalMessages > 0}
+      <p class="lead">{formatPercent(failRate)} of checked messages failed DMARC in the current dataset.</p>
     {:else}
-      <div class="empty">No data</div>
+      <p class="lead">Once data is imported, this chart helps you spot whether problems are growing or settling down.</p>
     {/if}
-  </div>
-  <div class="chart-box">
+
     {#if trend && trend.length > 0}
-      <canvas bind:this={lineCanvas}></canvas>
+      <div class="chart-frame">
+        <canvas bind:this={lineCanvas}></canvas>
+      </div>
     {:else}
-      <div class="empty">No trend data</div>
+      <div class="empty">No trend data yet</div>
     {/if}
   </div>
 </div>
@@ -106,26 +94,53 @@
 <style>
   .charts {
     display: grid;
-    grid-template-columns: 1fr 2fr;
     gap: 1rem;
     padding: 0 1.5rem 1rem;
-  }
-
-  @media (max-width: 700px) {
-    .charts { grid-template-columns: 1fr; }
   }
 
   .chart-box {
     background: #fff;
     border: 1px solid #e2e8f0;
-    border-radius: 8px;
-    padding: 1rem;
-    height: 280px;
+    border-radius: 16px;
+    padding: 1rem 1.05rem;
     position: relative;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.05);
+  }
+
+  .narrative-box {
+    display: grid;
+    gap: 0.45rem;
+    align-content: start;
+  }
+
+  .chart-frame {
+    position: relative;
+    height: 280px;
+    min-height: 280px;
+  }
+
+  .eyebrow {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #64748b;
+  }
+
+  h2 {
+    font-size: 1.15rem;
+    color: #0f172a;
+  }
+
+  .lead {
+    color: #475569;
+    font-size: 0.95rem;
+    line-height: 1.5;
+    margin-bottom: 0.35rem;
   }
 
   canvas {
+    display: block;
     width: 100% !important;
     height: 100% !important;
   }
@@ -137,5 +152,16 @@
     height: 100%;
     color: #94a3b8;
     font-size: 0.9rem;
+  }
+
+  @media (max-width: 720px) {
+    .charts {
+      padding-inline: 1rem;
+    }
+
+    .chart-frame {
+      height: 240px;
+      min-height: 240px;
+    }
   }
 </style>

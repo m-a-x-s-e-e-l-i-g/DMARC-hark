@@ -3,6 +3,7 @@
   import Svelecte from 'svelecte'
   import { getDomains, getDomainSummary, getDomainSources, getDomainFailures,
            getDomainTrend, getIngestStatus, triggerIngest } from './lib/api.js'
+  import InsightsPanel from './lib/InsightsPanel.svelte'
   import SummaryCards from './lib/SummaryCards.svelte'
   import Charts from './lib/Charts.svelte'
   import SourcesTable from './lib/SourcesTable.svelte'
@@ -281,6 +282,7 @@
   {#if loading}
     <div class="loading">Loading…</div>
   {:else if selectedDomain}
+    <InsightsPanel domain={selectedDomain} {summary} {sources} {failures} {trend} />
     <SummaryCards {summary} />
     <Charts {summary} {trend} />
     <SourcesTable {sources} />
@@ -526,7 +528,7 @@
 
   /* Section spacing above cards */
   :global(.cards) {
-    margin-top: 1.25rem;
+    margin-top: 0.25rem;
   }
 
   @keyframes spin {

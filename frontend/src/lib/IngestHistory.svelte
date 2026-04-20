@@ -63,39 +63,42 @@
   </div>
 
   {#if runs.length > 0}
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Status</th>
-            <th>Started</th>
-            <th>Finished</th>
-            <th>Folder</th>
-            <th>Results</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each runs as run}
+    <details class="details-panel">
+      <summary>See recent sync details</summary>
+      <div class="table-wrap">
+        <table>
+          <thead>
             <tr>
-              <td>
-                <span class={`run-status ${statusClass(run.status)}`}>
-                  {formatStatus(run.status)}
-                </span>
-              </td>
-              <td>{formatTimestamp(run.started_at)}</td>
-              <td>{formatTimestamp(run.finished_at)}</td>
-              <td>{run.imap_folder || 'INBOX'}</td>
-              <td>
-                <div class="results-cell">{formatRunSummary(run)}</div>
-                {#if run.error_message}
-                  <div class="error-text">{run.error_message}</div>
-                {/if}
-              </td>
+              <th>Status</th>
+              <th>Started</th>
+              <th>Finished</th>
+              <th>Folder</th>
+              <th>Results</th>
             </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {#each runs as run}
+              <tr>
+                <td>
+                  <span class={`run-status ${statusClass(run.status)}`}>
+                    {formatStatus(run.status)}
+                  </span>
+                </td>
+                <td>{formatTimestamp(run.started_at)}</td>
+                <td>{formatTimestamp(run.finished_at)}</td>
+                <td>{run.imap_folder || 'INBOX'}</td>
+                <td>
+                  <div class="results-cell">{formatRunSummary(run)}</div>
+                  {#if run.error_message}
+                    <div class="error-text">{run.error_message}</div>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </details>
   {/if}
 </section>
 
@@ -168,6 +171,23 @@
 
   .table-wrap {
     overflow-x: auto;
+  }
+
+  .details-panel {
+    border-top: 1px solid #e2e8f0;
+    margin-top: 0.25rem;
+  }
+
+  .details-panel summary {
+    cursor: pointer;
+    list-style: none;
+    padding: 0.9rem 0.15rem 0.8rem;
+    font-weight: 600;
+    color: #1e293b;
+  }
+
+  .details-panel summary::-webkit-details-marker {
+    display: none;
   }
 
   table {

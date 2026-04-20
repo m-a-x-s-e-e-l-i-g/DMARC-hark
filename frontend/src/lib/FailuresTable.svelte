@@ -12,6 +12,10 @@
       : []
   )
 
+  const preview = $derived(sorted.slice(0, 5))
+  const rejectCount = $derived(sorted.filter((row) => row.disposition === 'reject').length)
+  const quarantineCount = $derived(sorted.filter((row) => row.disposition === 'quarantine').length)
+
   function fmtDate(ts) {
     if (!ts) return '—'
     return new Date(ts * 1000).toISOString().slice(0, 10)
@@ -25,50 +29,77 @@
 </script>
 
 <section class="table-section">
-  <h2>Failures</h2>
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Failures</p>
+      <h2>Recent issues worth checking</h2>
+      <p class="subcopy">A short list first. Open the full log only when you need the raw record view.</p>
+    </div>
+    <div class="failure-summary">
+      <span>{rejectCount} reject</span>
+      <span>{quarantineCount} quarantine</span>
+    </div>
+  </div>
   {#if sorted.length === 0}
     <p class="empty">No failure records.</p>
   {:else}
-    <div class="scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Date</th>
-            <th>Source IP</th>
-            <th>Count</th>
-            <th>Disposition</th>
-            <th>SPF</th>
-            <th>DKIM</th>
-            <th>Header From</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each sorted as row}
-            <tr class={dispositionClass(row.disposition)}>
-              <td>{fmtDate(row.date_begin)}</td>
-              <td>{row.source_ip ?? '—'}</td>
-              <td>{row.count ?? '—'}</td>
-              <td>
-                <span class="badge {dispositionClass(row.disposition)}">
-                  {row.disposition ?? '—'}
-                </span>
-              </td>
-              <td>
-                <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">
-                  {row.spf_result ?? '—'}
-                </span>
-              </td>
-              <td>
-                <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">
-                  {row.dkim_result ?? '—'}
-                </span>
-              </td>
-              <td>{row.header_from ?? '—'}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+    <div class="failure-list">
+      {#each preview as row}
+        <article class={`failure-card ${dispositionClass(row.disposition)}`}>
+          <div class="failure-top">
+            <div>
+              <h3>{row.source_ip ?? 'Unknown source'}</h3>
+              <p>{fmtDate(row.date_begin)}{#if row.header_from} for {row.header_from}{/if}</p>
+            </div>
+            <span class="count-pill">{row.count ?? 0}</span>
+          </div>
+
+          <div class="failure-meta">
+            <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
+            <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">SPF {row.spf_result ?? '—'}</span>
+            <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">DKIM {row.dkim_result ?? '—'}</span>
+          </div>
+        </article>
+      {/each}
     </div>
+
+    <details class="details-panel">
+      <summary>See the full failure log</summary>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Source IP</th>
+              <th>Count</th>
+              <th>Disposition</th>
+              <th>SPF</th>
+              <th>DKIM</th>
+              <th>Header From</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each sorted as row}
+              <tr class={dispositionClass(row.disposition)}>
+                <td>{fmtDate(row.date_begin)}</td>
+                <td>{row.source_ip ?? '—'}</td>
+                <td>{row.count ?? '—'}</td>
+                <td>
+                  <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
+                </td>
+                <td>
+                  <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">{row.spf_result ?? '—'}</span>
+                </td>
+                <td>
+                  <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">{row.dkim_result ?? '—'}</span>
+                </td>
+                <td>{row.header_from ?? '—'}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </details>
   {/if}
 </section>
 
@@ -77,18 +108,126 @@
     padding: 0 1.5rem 2rem;
   }
 
+  .section-head {
+    display: flex;
+    align-items: end;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .eyebrow {
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748b;
+  }
+
   h2 {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #1e293b;
+    margin-top: 0.18rem;
+  }
+
+  .subcopy {
+    margin-top: 0.2rem;
+    color: #64748b;
+    font-size: 0.92rem;
+  }
+
+  .failure-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .failure-summary span,
+  .count-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.35rem 0.6rem;
+    border-radius: 999px;
+    background: #e2e8f0;
+    color: #334155;
+    font-weight: 600;
+    font-size: 0.8rem;
+  }
+
+  .failure-list {
+    display: grid;
+    gap: 0.85rem;
+  }
+
+  .failure-card {
+    display: grid;
+    gap: 0.8rem;
+    padding: 1rem 1.05rem;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.05);
+  }
+
+  .failure-card.reject {
+    background: #fff7f7;
+    border-color: #fecaca;
+  }
+
+  .failure-card.quarantine {
+    background: #fff9f4;
+    border-color: #fed7aa;
+  }
+
+  .failure-top {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  .failure-top h3 {
     font-size: 1rem;
+    color: #0f172a;
+  }
+
+  .failure-top p {
+    margin-top: 0.15rem;
+    color: #64748b;
+    font-size: 0.9rem;
+  }
+
+  .failure-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .details-panel {
+    margin-top: 0.95rem;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.05);
+  }
+
+  .details-panel summary {
+    cursor: pointer;
+    list-style: none;
+    padding: 0.95rem 1.05rem;
     font-weight: 600;
     color: #1e293b;
-    margin: 0 0 0.75rem;
+  }
+
+  .details-panel summary::-webkit-details-marker {
+    display: none;
   }
 
   .scroll {
     overflow-x: auto;
-    border-radius: 8px;
-    border: 1px solid #e2e8f0;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    border-top: 1px solid #e2e8f0;
   }
 
   table {
@@ -173,5 +312,17 @@
   .empty {
     color: #94a3b8;
     font-size: 0.9rem;
+  }
+
+  @media (max-width: 720px) {
+    .table-section {
+      padding-inline: 1rem;
+    }
+
+    .section-head,
+    .failure-top {
+      flex-direction: column;
+      align-items: stretch;
+    }
   }
 </style>

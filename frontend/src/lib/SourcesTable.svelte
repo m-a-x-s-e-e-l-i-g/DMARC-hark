@@ -7,6 +7,8 @@
       : []
   )
 
+  const topSources = $derived(sorted.slice(0, 5))
+
   function isSuspicious(row) {
     const total = row.total_count ?? 0
     return (
@@ -29,53 +31,79 @@
 </script>
 
 <section class="table-section">
-  <h2>Sources</h2>
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Sources</p>
+      <h2>Who is sending the most mail</h2>
+      <p class="subcopy">Start here before opening the full source table.</p>
+    </div>
+  </div>
   {#if sorted.length === 0}
     <p class="empty">No source data.</p>
   {:else}
-    <div class="scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>IP Address</th>
-            <th>Header From</th>
-            <th>Count</th>
-            <th>Disposition</th>
-            <th>SPF Passes</th>
-            <th>DKIM Passes</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each sorted as row}
-            <tr class={isSuspicious(row) ? 'suspicious' : ''}>
-              <td>
-                {row.source_ip ?? '—'}
-                {#if isSuspicious(row)}
-                  <span class="warn-badge">⚠️ Suspicious</span>
-                {/if}
-              </td>
-              <td>{row.header_from ?? '—'}</td>
-              <td>{row.total_count ?? '—'}</td>
-              <td>
-                <span class="badge {dispositionClass(row.disposition)}">
-                  {row.disposition ?? '—'}
-                </span>
-              </td>
-              <td>
-                <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">
-                  {row.spf_pass ?? 0} / {row.total_count ?? 0}
-                </span>
-              </td>
-              <td>
-                <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">
-                  {row.dkim_pass ?? 0} / {row.total_count ?? 0}
-                </span>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+    <div class="source-list">
+      {#each topSources as row}
+        <article class:suspicious-card={isSuspicious(row)} class="source-card">
+          <div class="source-main">
+            <div>
+              <h3>{row.source_ip ?? 'Unknown source'}</h3>
+              <p>{row.header_from ?? 'No header-from value'}</p>
+            </div>
+            <strong>{row.total_count ?? 0}</strong>
+          </div>
+
+          <div class="source-meta">
+            <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? 'none'}</span>
+            <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">SPF {row.spf_pass ?? 0}/{row.total_count ?? 0}</span>
+            <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">DKIM {row.dkim_pass ?? 0}/{row.total_count ?? 0}</span>
+            {#if isSuspicious(row)}
+              <span class="warn-badge">Needs review</span>
+            {/if}
+          </div>
+        </article>
+      {/each}
     </div>
+
+    <details class="details-panel">
+      <summary>See all source details</summary>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>IP Address</th>
+              <th>Header From</th>
+              <th>Count</th>
+              <th>Disposition</th>
+              <th>SPF Passes</th>
+              <th>DKIM Passes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each sorted as row}
+              <tr class={isSuspicious(row) ? 'suspicious' : ''}>
+                <td>
+                  {row.source_ip ?? '—'}
+                  {#if isSuspicious(row)}
+                    <span class="warn-badge">Needs review</span>
+                  {/if}
+                </td>
+                <td>{row.header_from ?? '—'}</td>
+                <td>{row.total_count ?? '—'}</td>
+                <td>
+                  <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
+                </td>
+                <td>
+                  <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">{row.spf_pass ?? 0} / {row.total_count ?? 0}</span>
+                </td>
+                <td>
+                  <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">{row.dkim_pass ?? 0} / {row.total_count ?? 0}</span>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </details>
   {/if}
 </section>
 
@@ -84,18 +112,105 @@
     padding: 0 1.5rem 1.5rem;
   }
 
+  .section-head {
+    margin-bottom: 0.85rem;
+  }
+
+  .eyebrow {
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748b;
+  }
+
   h2 {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #1e293b;
+    margin-top: 0.18rem;
+  }
+
+  .subcopy {
+    margin-top: 0.2rem;
+    color: #64748b;
+    font-size: 0.92rem;
+  }
+
+  .source-list {
+    display: grid;
+    gap: 0.85rem;
+  }
+
+  .source-card {
+    display: grid;
+    gap: 0.8rem;
+    padding: 1rem 1.05rem;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.05);
+  }
+
+  .suspicious-card {
+    background: #fffdf7;
+    border-color: #f4d7a3;
+  }
+
+  .source-main {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  .source-main h3 {
     font-size: 1rem;
+    color: #0f172a;
+  }
+
+  .source-main p {
+    margin-top: 0.15rem;
+    color: #64748b;
+    font-size: 0.9rem;
+  }
+
+  .source-main strong {
+    font-size: 1.5rem;
+    line-height: 1;
+    color: #0f172a;
+  }
+
+  .source-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .details-panel {
+    margin-top: 0.95rem;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.05);
+  }
+
+  .details-panel summary {
+    cursor: pointer;
+    list-style: none;
+    padding: 0.95rem 1.05rem;
     font-weight: 600;
     color: #1e293b;
-    margin: 0 0 0.75rem;
+  }
+
+  .details-panel summary::-webkit-details-marker {
+    display: none;
   }
 
   .scroll {
     overflow-x: auto;
-    border-radius: 8px;
-    border: 1px solid #e2e8f0;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    border-top: 1px solid #e2e8f0;
   }
 
   table {
@@ -164,14 +279,23 @@
 
   .warn-badge {
     display: inline-block;
-    font-size: 0.7rem;
-    margin-left: 0.4rem;
+    font-size: 0.72rem;
     color: #d97706;
-    font-weight: 500;
+    font-weight: 700;
   }
 
   .empty {
     color: #94a3b8;
     font-size: 0.9rem;
+  }
+
+  @media (max-width: 720px) {
+    .table-section {
+      padding-inline: 1rem;
+    }
+
+    .source-main {
+      flex-direction: column;
+    }
   }
 </style>
