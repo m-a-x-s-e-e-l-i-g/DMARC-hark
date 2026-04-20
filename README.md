@@ -1,2 +1,136 @@
 # DMARC-hark
-Ingests DMARC reports from an email inbox and turn them into clear insights.
+
+> **Hark** – as in _lekker data harken_
+
+Ingests DMARC aggregate reports from an email inbox and turns them into clear, actionable insights in a clean dashboard.
+
+---
+
+## Features
+
+- **IMAP ingestion** – connects to any IMAP mailbox, fetches unseen emails and extracts DMARC report attachments (`.xml`, `.xml.gz`, `.zip`)
+- **DMARC parsing** – extracts policy domain, source IP, count, disposition, SPF/DKIM result & alignment, and date range from every record
+- **SQLite storage** – flat `reports` + `records` tables, zero-config
+- **REST API** – minimal Flask API with domain summaries, source breakdowns, failure lists, and trend data
+- **Svelte 5 dashboard** – domain selector, summary cards, charts (doughnut + time series), sources table, failures table with suspicious IP highlighting
+
+---
+
+## Repository layout
+
+```
+DMARC-hark/
+├── backend/
+│   ├── app/
+│   │   ├── __init__.py
+│   │   ├── api.py          # Flask routes
+│   │   ├── database.py     # SQLite helpers
+│   │   ├── ingest.py       # IMAP fetcher
+│   │   └── parser.py       # DMARC XML parser
+│   ├── tests/
+│   │   └── test_parser.py
+│   ├── .env.example
+│   ├── main.py
+│   └── requirements.txt
+└── frontend/
+    ├── src/
+    │   ├── lib/
+    │   │   ├── api.js
+    │   │   ├── Charts.svelte
+    │   │   ├── FailuresTable.svelte
+    │   │   ├── SourcesTable.svelte
+    │   │   └── SummaryCards.svelte
+    │   ├── App.svelte
+    │   └── main.js
+    ├── index.html
+    ├── package.json
+    └── vite.config.js
+```
+
+---
+
+## Quick start
+
+### 1 – Backend
+
+```bash
+cd backend
+
+# Copy and edit environment variables
+cp .env.example .env
+# Fill in your IMAP credentials in .env
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Start the API server (port 5000)
+python main.py
+```
+
+### 2 – Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev        # dev server at http://localhost:5173
+# or
+npm run build      # production build → dist/
+```
+
+Open **http://localhost:5173** in your browser.
+
+---
+
+## Environment variables
+
+Copy `backend/.env.example` to `backend/.env` and set:
+
+| Variable | Description | Default |
+|---|---|---|
+| `IMAP_HOST` | IMAP server hostname | – |
+| `IMAP_PORT` | IMAP port (SSL) | `993` |
+| `IMAP_USER` | Mailbox username / email | – |
+| `IMAP_PASS` | Mailbox password | – |
+| `IMAP_FOLDER` | Folder to watch | `INBOX` |
+| `DB_PATH` | Path to SQLite database file | `dmarc.db` |
+
+---
+
+## API reference
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/domains` | List all domains with report counts |
+| `GET` | `/domain/<domain>/summary` | Pass/fail rates, SPF/DKIM stats |
+| `GET` | `/domain/<domain>/sources` | Sending IPs with per-IP stats |
+| `GET` | `/domain/<domain>/failures` | Records with failures, sorted newest-first |
+| `GET` | `/domain/<domain>/trend` | Daily fail/total counts for charting |
+| `POST` | `/ingest` | Trigger IMAP fetch and import |
+
+---
+
+## Running the tests
+
+```bash
+cd backend
+python tests/test_parser.py
+```
+
+---
+
+## Dashboard overview
+
+- **Summary cards** – pass rate, fail rate, SPF pass rate, DKIM pass rate, total messages, report count
+- **Doughnut chart** – pass vs fail distribution
+- **Line chart** – failure trend over time
+- **Sources table** – all sending IPs, highlighted orange if failures detected, ⚠️ badge for suspicious sources
+- **Failures table** – individual failure records, reject highlighted red, quarantine highlighted orange
+
+---
+
+## Constraints
+
+- No auth
+- No paid external services
+- SQLite only (no server-side DB needed)
+- Pure stdlib for parsing (no extra XML/IMAP deps)
