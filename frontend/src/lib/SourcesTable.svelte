@@ -3,22 +3,29 @@
 
   const sorted = $derived(
     sources
-      ? [...sources].sort((a, b) => (b.count ?? 0) - (a.count ?? 0))
+      ? [...sources].sort((a, b) => (b.total_count ?? 0) - (a.total_count ?? 0))
       : []
   )
 
   function isSuspicious(row) {
+    const total = row.total_count ?? 0
     return (
       (row.disposition && row.disposition !== 'none') ||
-      (row.spf_result && row.spf_result !== 'pass') ||
-      (row.dkim_result && row.dkim_result !== 'pass')
+      (row.spf_pass ?? total) < total ||
+      (row.dkim_pass ?? total) < total
     )
   }
 
-  const badge = (val, good = 'pass') =>
-    val
-      ? `<span class="badge ${val === good ? 'ok' : 'bad'}">${val}</span>`
-      : '—'
+  function dispositionClass(disp) {
+    if (disp === 'reject') return 'bad'
+    if (disp === 'quarantine') return 'warn'
+    return 'ok'
+  }
+
+  function passBadgeClass(passes, total) {
+    if (!total) return ''
+    return passes >= total ? 'ok' : 'bad'
+  }
 </script>
 
 <section class="table-section">
@@ -31,12 +38,11 @@
         <thead>
           <tr>
             <th>IP Address</th>
+            <th>Header From</th>
             <th>Count</th>
             <th>Disposition</th>
-            <th>SPF Result</th>
-            <th>DKIM Result</th>
-            <th>SPF Align</th>
-            <th>DKIM Align</th>
+            <th>SPF Passes</th>
+            <th>DKIM Passes</th>
           </tr>
         </thead>
         <tbody>
@@ -48,30 +54,21 @@
                   <span class="warn-badge">⚠️ Suspicious</span>
                 {/if}
               </td>
-              <td>{row.count ?? '—'}</td>
+              <td>{row.header_from ?? '—'}</td>
+              <td>{row.total_count ?? '—'}</td>
               <td>
-                <span class="badge {row.disposition === 'none' ? 'ok' : row.disposition === 'reject' ? 'bad' : 'warn'}">
+                <span class="badge {dispositionClass(row.disposition)}">
                   {row.disposition ?? '—'}
                 </span>
               </td>
               <td>
-                <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">
-                  {row.spf_result ?? '—'}
+                <span class="badge {passBadgeClass(row.spf_pass, row.total_count)}">
+                  {row.spf_pass ?? 0} / {row.total_count ?? 0}
                 </span>
               </td>
               <td>
-                <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">
-                  {row.dkim_result ?? '—'}
-                </span>
-              </td>
-              <td>
-                <span class="badge {row.spf_align === 'pass' ? 'ok' : 'bad'}">
-                  {row.spf_align ?? '—'}
-                </span>
-              </td>
-              <td>
-                <span class="badge {row.dkim_align === 'pass' ? 'ok' : 'bad'}">
-                  {row.dkim_align ?? '—'}
+                <span class="badge {passBadgeClass(row.dkim_pass, row.total_count)}">
+                  {row.dkim_pass ?? 0} / {row.total_count ?? 0}
                 </span>
               </td>
             </tr>

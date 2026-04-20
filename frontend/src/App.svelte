@@ -20,7 +20,9 @@
   onMount(async () => {
     try {
       const data = await getDomains()
-      domains = data.domains ?? data ?? []
+      domains = (Array.isArray(data) ? data : data.domains ?? []).map((d) =>
+        typeof d === 'string' ? d : d.domain
+      )
       if (domains.length > 0) {
         selectedDomain = domains[0]
       }

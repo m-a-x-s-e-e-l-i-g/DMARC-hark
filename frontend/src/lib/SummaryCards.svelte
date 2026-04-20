@@ -3,6 +3,11 @@
 
   const pct = (v) => (v == null ? '—' : `${Number(v).toFixed(1)}%`)
   const num = (v) => (v == null ? '—' : Number(v).toLocaleString())
+
+  // fail_rate is derived from pass_rate since the backend only returns pass_rate
+  const failRate = $derived(
+    summary?.pass_rate != null ? (100 - Number(summary.pass_rate)).toFixed(1) + '%' : '—'
+  )
 </script>
 
 <div class="cards">
@@ -12,7 +17,7 @@
   </div>
   <div class="card fail">
     <div class="label">Fail Rate</div>
-    <div class="value">{pct(summary?.fail_rate)}</div>
+    <div class="value">{failRate}</div>
   </div>
   <div class="card">
     <div class="label">SPF Pass Rate</div>
@@ -24,7 +29,7 @@
   </div>
   <div class="card">
     <div class="label">Total Messages</div>
-    <div class="value">{num(summary?.total_messages)}</div>
+    <div class="value">{num(summary?.total_count)}</div>
   </div>
   <div class="card">
     <div class="label">Reports</div>

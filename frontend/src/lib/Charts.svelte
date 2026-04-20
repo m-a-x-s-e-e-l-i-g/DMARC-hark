@@ -61,7 +61,7 @@
         labels: sorted.map((d) => d.date),
         datasets: [{
           label: 'Failures',
-          data: sorted.map((d) => d.count),
+          data: sorted.map((d) => d.fail_count),
           borderColor: '#dc2626',
           backgroundColor: 'rgba(220,38,38,0.1)',
           fill: true,

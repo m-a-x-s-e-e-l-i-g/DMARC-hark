@@ -4,13 +4,18 @@
   const sorted = $derived(
     failures
       ? [...failures].sort((a, b) => {
-          if (!a.date && !b.date) return 0
-          if (!a.date) return 1
-          if (!b.date) return -1
-          return b.date.localeCompare(a.date)
+          if (!a.date_begin && !b.date_begin) return 0
+          if (!a.date_begin) return 1
+          if (!b.date_begin) return -1
+          return b.date_begin - a.date_begin
         })
       : []
   )
+
+  function fmtDate(ts) {
+    if (!ts) return '—'
+    return new Date(ts * 1000).toISOString().slice(0, 10)
+  }
 
   function dispositionClass(disp) {
     if (disp === 'reject') return 'reject'
@@ -40,7 +45,7 @@
         <tbody>
           {#each sorted as row}
             <tr class={dispositionClass(row.disposition)}>
-              <td>{row.date ?? '—'}</td>
+              <td>{fmtDate(row.date_begin)}</td>
               <td>{row.source_ip ?? '—'}</td>
               <td>{row.count ?? '—'}</td>
               <td>
