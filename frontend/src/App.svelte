@@ -195,7 +195,7 @@
     }
 
     await Promise.all([loadDomains(), loadOverview(), loadIngestState({ refreshData: false })])
-    if (selectedDomain) {
+    if (activeWorkspace === 'domain' && selectedDomain) {
       lastLoadedDomain = selectedDomain
       await loadDomainData(selectedDomain)
     }
@@ -627,14 +627,17 @@
     }
 
     try {
+      const sourcePromise = background ? Promise.resolve(null) : getDomainSources(domain)
       const [sum, src, fail, tnd] = await Promise.all([
         getDomainSummary(domain),
-        getDomainSources(domain),
+        sourcePromise,
         getDomainFailures(domain),
         getDomainTrend(domain)
       ])
       summary = sum
-      sources = src.sources ?? src ?? []
+      if (src !== null) {
+        sources = src.sources ?? src ?? []
+      }
       failures = fail.failures ?? fail ?? []
       trend = tnd.trend ?? tnd ?? []
     } catch (e) {
@@ -666,7 +669,7 @@
         loadOverview({ background: true })
       ])
 
-      if (selectedDomain && domains.includes(selectedDomain)) {
+      if (activeWorkspace === 'domain' && selectedDomain && domains.includes(selectedDomain)) {
         await loadDomainData(selectedDomain, { background: true })
       }
 
@@ -677,6 +680,11 @@
   }
 
   $effect(() => {
+    if (activeWorkspace !== 'domain') {
+      lastLoadedDomain = ''
+      return
+    }
+
     if (!selectedDomain) {
       return
     }
@@ -730,7 +738,7 @@
           setIngestStatus(formatIngestStatus(latestRun))
         }
         await Promise.all([loadDomains(), loadOverview()])
-        if (selectedDomain) {
+        if (activeWorkspace === 'domain' && selectedDomain) {
           await loadDomainData(selectedDomain)
         }
       }
