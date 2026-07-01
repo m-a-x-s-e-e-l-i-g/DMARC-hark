@@ -4,25 +4,11 @@ services:
       context: ./backend
     depends_on:
       - clickhouse
+    env_file:
+      - ./docker.env
     environment:
       PORT: 5000
       DB_PATH: /data/dmarc.db
-      CLICKHOUSE_HOST: ${CLICKHOUSE_HOST:-clickhouse}
-      CLICKHOUSE_PORT: ${CLICKHOUSE_PORT:-8123}
-      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dmarc}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dmarc}
-      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-dmarc}
-      CLICKHOUSE_SECURE: ${CLICKHOUSE_SECURE:-0}
-      IMAP_HOST: ${IMAP_HOST:-}
-      IMAP_PORT: ${IMAP_PORT:-993}
-      IMAP_USER: ${IMAP_USER:-}
-      IMAP_PASS: ${IMAP_PASS:-}
-      IMAP_FOLDER: ${IMAP_FOLDER:-INBOX}
-      KNOWN_MAIL_SOURCE_IPS: ${KNOWN_MAIL_SOURCE_IPS:-}
-      MAILCAMPAIGNS_SOURCE_IPS: ${MAILCAMPAIGNS_SOURCE_IPS:-}
-      ENABLE_IP_GEOLOOKUP: ${ENABLE_IP_GEOLOOKUP:-1}
-      ENABLE_IP_GEOLOOKUP_LIVE: ${ENABLE_IP_GEOLOOKUP_LIVE:-0}
-      IP_GEOLOOKUP_WORKERS: ${IP_GEOLOOKUP_WORKERS:-2}
     volumes:
       - legacy-data:/data
     ports:

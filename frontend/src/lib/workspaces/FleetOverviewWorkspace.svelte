@@ -4,8 +4,7 @@
   let {
     overview = { totals: {}, domains: [] },
     selectedDomain = '',
-    onSelectDomain = () => {},
-    onOpenDomainWorkspace = () => {}
+    onSelectDomain = () => {}
   } = $props()
 </script>
 
@@ -14,11 +13,10 @@
     <div>
       <p class="section-eyebrow">Fleet view</p>
       <h1>All monitored domains</h1>
-      <p class="section-copy">Start here to detect which domains need a deeper investigation.</p>
+      <p class="section-copy">
+        Start here to detect risk across every domain, then open one domain row for deeper investigation.
+      </p>
     </div>
-    <button class="action-btn secondary-btn" onclick={onOpenDomainWorkspace}>
-      Go to domain investigation
-    </button>
   </div>
 
   <GlobalOverview

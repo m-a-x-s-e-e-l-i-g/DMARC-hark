@@ -26,9 +26,30 @@
   const WORKSPACE_QUERY_KEY = 'workspace'
   const DOMAIN_QUERY_KEY = 'domain'
   const WORKSPACES = [
-    { id: 'overview', label: 'Fleet overview', short: 'All monitored domains' },
-    { id: 'domain', label: 'Domain investigation', short: 'Single-domain details' },
-    { id: 'ingest', label: 'Ingestion operations', short: 'Sync controls and runs' }
+    {
+      id: 'overview',
+      code: 'OV',
+      label: 'Fleet overview',
+      short: 'Cross-domain risk visibility',
+      heading: 'Monitor every domain in one place',
+      description: 'Start broad to find risky domains fast, then drill into a single domain for root-cause analysis.'
+    },
+    {
+      id: 'domain',
+      code: 'DI',
+      label: 'Domain investigation',
+      short: 'Single-domain diagnostics',
+      heading: 'Investigate one domain at a time',
+      description: 'Use the dedicated domain filter here to inspect alignment, failures, source patterns, and trends.'
+    },
+    {
+      id: 'ingest',
+      code: 'IO',
+      label: 'Ingestion operations',
+      short: 'Sync controls and run history',
+      heading: 'Operate mailbox sync safely',
+      description: 'Run, stop, and review ingestion jobs without mixing operational controls into analysis workflows.'
+    }
   ]
   const DEFAULT_WORKSPACE = 'overview'
   const WORKSPACE_IDS = new Set(WORKSPACES.map((workspace) => workspace.id))
@@ -69,6 +90,10 @@
   let keydownListener = null
   let popstateListener = null
   let urlSyncReady = false
+
+  const activeWorkspaceMeta = $derived(
+    WORKSPACES.find((workspace) => workspace.id === activeWorkspace) ?? WORKSPACES[0]
+  )
 
   function normalizeWorkspace(workspaceId) {
     return WORKSPACE_IDS.has(workspaceId) ? workspaceId : DEFAULT_WORKSPACE
@@ -866,134 +891,165 @@
   }
 </script>
 
-<div class="app">
-  <header>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="DMARC workspaces">
     <div class="brand">
       <span class="logo">🛡️</span>
       <div class="brand-copy">
         <span class="name">DMARC-hark</span>
-        <span class="tagline">DMARC operations workspace</span>
+        <span class="tagline">Operations workspace</span>
       </div>
     </div>
-    <div class="header-status">
-      <span class:live-pill={ingestRunning} class="status-pill idle-pill">
-        {#if ingestRunning}
-          <span class="pulse" aria-hidden="true"></span>
-        {/if}
-        {ingestRunning ? 'Ingest running' : 'Ingest idle'}
-      </span>
+
+    <nav class="sidebar-nav" aria-label="Workspace sections">
+      {#each WORKSPACES as workspace}
+        <button
+          class="workspace-link"
+          class:active-link={activeWorkspace === workspace.id}
+          onclick={() => openWorkspace(workspace.id)}
+        >
+          <span class="workspace-code">{workspace.code}</span>
+          <span class="workspace-copy">
+            <strong>{workspace.label}</strong>
+            <small>{workspace.short}</small>
+          </span>
+        </button>
+      {/each}
+    </nav>
+
+    <section class="sidebar-card">
+      <p class="card-label">Domain focus</p>
+      {#if selectedDomain}
+        <p class="card-value">{selectedDomain}</p>
+        <p class="card-copy">Detailed domain filtering lives inside Domain investigation to keep context clean.</p>
+      {:else if domains.length === 0}
+        <p class="card-value muted">No domains imported</p>
+        <p class="card-copy">Run a mailbox sync in Ingestion operations to build your fleet-wide view.</p>
+      {:else}
+        <p class="card-value muted">No domain selected</p>
+        <p class="card-copy">Open Domain investigation and choose a domain from the dedicated domain filter.</p>
+      {/if}
+    </section>
+
+    <section class="sidebar-card">
+      <p class="card-label">Sync monitor</p>
+      <p class="card-value">{ingestRunning ? 'Mailbox sync running' : 'Mailbox sync idle'}</p>
       <button
         onclick={() => toggleIngestConsole()}
-        class="action-btn console-btn"
+        class="action-btn console-btn sidebar-console-btn"
         aria-pressed={ingestConsoleOpen}
       >
-        {ingestConsoleOpen ? 'Hide console' : 'Show console'}
+        {ingestConsoleOpen ? 'Hide sync console' : 'Show sync console'}
       </button>
-    </div>
-  </header>
+      <p class="card-copy">Console visibility is global, while start/stop/reset controls stay in Ingestion operations.</p>
+    </section>
+  </aside>
 
-  <nav class="workspace-rail" aria-label="Workspace sections">
-    {#each WORKSPACES as workspace}
-      <button
-        class="workspace-tab"
-        class:active-tab={activeWorkspace === workspace.id}
-        onclick={() => openWorkspace(workspace.id)}
-      >
-        <strong>{workspace.label}</strong>
-        <span>{workspace.short}</span>
-      </button>
-    {/each}
-  </nav>
-
-  <section class="sync-console" class:open={ingestConsoleOpen} aria-label="Mailbox sync console">
-    <div class="console-toolbar">
-      <div class="console-heading">
-        <p class="console-title">Mailbox Sync Console</p>
-        <p class="console-meta">
-          {#if ingestConsoleRunId}
-            Run #{ingestConsoleRunId} · {ingestRunning ? 'live' : 'idle'} · ~ toggles · Esc closes
-          {:else}
-            No sync run selected yet · ~ toggles · Esc closes
-          {/if}
-        </p>
+  <div class="main-column">
+    <header class="workspace-header">
+      <div>
+        <p class="workspace-eyebrow">{activeWorkspaceMeta.label}</p>
+        <h1>{activeWorkspaceMeta.heading}</h1>
+        <p class="workspace-header-copy">{activeWorkspaceMeta.description}</p>
       </div>
-      <div class="console-actions">
-        <button class="console-action" onclick={clearIngestConsole}>Clear</button>
-        <button class="console-action" onclick={() => toggleIngestConsole(false)}>Close</button>
-      </div>
-    </div>
-
-    <div class="console-output" bind:this={ingestConsoleBody}>
-      {#if ingestConsoleLines.length === 0}
-        <p class="console-empty">
+      <div class="workspace-header-status">
+        <span class:live-pill={ingestRunning} class="status-pill idle-pill">
           {#if ingestRunning}
-            Mailbox sync is running. Waiting for the first event...
-          {:else if ingestConsoleRunId}
-            No events recorded for this sync run.
-          {:else}
-            Start a mailbox sync to stream events here.
+            <span class="pulse" aria-hidden="true"></span>
           {/if}
-        </p>
-      {:else}
-        {#each ingestConsoleLines as entry (entry.id)}
-          <div class={`console-line level-${entry.level ?? 'info'}`}>
-            <span class="console-time">{formatConsoleTimestamp(entry.created_at)}</span>
-            <span class="console-stage">{entry.stage ?? 'worker'}</span>
-            <span class="console-level">{formatConsoleLevel(entry.level)}</span>
-            <span class="console-message">{entry.message}</span>
-          </div>
-        {/each}
+          {ingestRunning ? 'Ingest running' : 'Ingest idle'}
+        </span>
+      </div>
+    </header>
+
+    {#if ingestStatus}
+      <div class="toast">{ingestStatus}</div>
+    {/if}
+
+    {#if error}
+      <div class="error-banner">{error}</div>
+    {/if}
+
+    <section class="sync-console" class:open={ingestConsoleOpen} aria-label="Mailbox sync console">
+      <div class="console-toolbar">
+        <div class="console-heading">
+          <p class="console-title">Mailbox Sync Console</p>
+          <p class="console-meta">
+            {#if ingestConsoleRunId}
+              Run #{ingestConsoleRunId} · {ingestRunning ? 'live' : 'idle'} · ~ toggles · Esc closes
+            {:else}
+              No sync run selected yet · ~ toggles · Esc closes
+            {/if}
+          </p>
+        </div>
+        <div class="console-actions">
+          <button class="console-action" onclick={clearIngestConsole}>Clear</button>
+          <button class="console-action" onclick={() => toggleIngestConsole(false)}>Close</button>
+        </div>
+      </div>
+
+      <div class="console-output" bind:this={ingestConsoleBody}>
+        {#if ingestConsoleLines.length === 0}
+          <p class="console-empty">
+            {#if ingestRunning}
+              Mailbox sync is running. Waiting for the first event...
+            {:else if ingestConsoleRunId}
+              No events recorded for this sync run.
+            {:else}
+              Start a mailbox sync to stream events here.
+            {/if}
+          </p>
+        {:else}
+          {#each ingestConsoleLines as entry}
+            <div class={`console-line level-${entry.level ?? 'info'}`}>
+              <span class="console-time">{formatConsoleTimestamp(entry.created_at)}</span>
+              <span class="console-stage">{entry.stage ?? 'worker'}</span>
+              <span class="console-level">{formatConsoleLevel(entry.level)}</span>
+              <span class="console-message">{entry.message}</span>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </section>
+
+    <main class="workspace-content">
+      {#if activeWorkspace === 'overview'}
+        <FleetOverviewWorkspace
+          {overview}
+          {selectedDomain}
+          onSelectDomain={(domain) => openDomainWorkspace(domain)}
+        />
       {/if}
-    </div>
-  </section>
 
-  {#if ingestStatus}
-    <div class="toast">{ingestStatus}</div>
-  {/if}
+      {#if activeWorkspace === 'domain'}
+        <DomainInvestigationWorkspace
+          {domains}
+          {selectedDomain}
+          {loading}
+          {summary}
+          {sources}
+          {failures}
+          {trend}
+          onSelectDomain={(domain) => setSelectedDomain(domain)}
+        />
+      {/if}
 
-  {#if error}
-    <div class="error-banner">{error}</div>
-  {/if}
-
-  <main class="workspace-content">
-    {#if activeWorkspace === 'overview'}
-      <FleetOverviewWorkspace
-        {overview}
-        {selectedDomain}
-        onSelectDomain={(domain) => openDomainWorkspace(domain)}
-        onOpenDomainWorkspace={() => openWorkspace('domain')}
-      />
-    {/if}
-
-    {#if activeWorkspace === 'domain'}
-      <DomainInvestigationWorkspace
-        {domains}
-        {selectedDomain}
-        {loading}
-        {summary}
-        {sources}
-        {failures}
-        {trend}
-        onSelectDomain={(domain) => setSelectedDomain(domain)}
-        onBackToOverview={() => openWorkspace('overview')}
-      />
-    {/if}
-
-    {#if activeWorkspace === 'ingest'}
-      <IngestionOperationsWorkspace
-        ingestRuns={ingestRuns}
-        lastCompletedIngest={lastCompletedIngest}
-        {ingestRunning}
-        {stopRequested}
-        {stopBusy}
-        {resetBusy}
-        syncButtonLabel={formatSyncButtonLabel()}
-        onStartIngest={handleIngest}
-        onStopIngest={handleStopIngest}
-        onResetDatabase={handleResetDatabase}
-      />
-    {/if}
-  </main>
+      {#if activeWorkspace === 'ingest'}
+        <IngestionOperationsWorkspace
+          ingestRuns={ingestRuns}
+          lastCompletedIngest={lastCompletedIngest}
+          {ingestRunning}
+          {stopRequested}
+          {stopBusy}
+          {resetBusy}
+          syncButtonLabel={formatSyncButtonLabel()}
+          onStartIngest={handleIngest}
+          onStopIngest={handleStopIngest}
+          onResetDatabase={handleResetDatabase}
+        />
+      {/if}
+    </main>
+  </div>
 </div>
 
 <style>
@@ -1003,67 +1059,241 @@
     padding: 0;
   }
 
+  :global(:root) {
+    --canvas: #edf2f7;
+    --surface: #ffffff;
+    --surface-soft: #f7fbff;
+    --ink: #0f172a;
+    --ink-soft: #475569;
+    --border: #d6e1ee;
+    --brand: #0ea5e9;
+    --brand-strong: #0369a1;
+    --shadow: 0 16px 35px rgba(15, 23, 42, 0.08);
+  }
+
   :global(body) {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    background: #f1f5f9;
-    color: #1e293b;
+    font-family: 'Sora', 'Avenir Next', 'Segoe UI', sans-serif;
+    background:
+      radial-gradient(circle at 2% 4%, rgba(14, 165, 233, 0.12), transparent 36%),
+      radial-gradient(circle at 98% 98%, rgba(2, 132, 199, 0.1), transparent 34%),
+      var(--canvas);
+    color: var(--ink);
     min-height: 100vh;
   }
 
-  .app {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding-bottom: 2rem;
+  .app-shell {
+    min-height: 100vh;
     display: grid;
-    gap: 0.95rem;
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: 1rem;
+    padding: 1rem;
   }
 
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.85rem 1.5rem;
-    background: #1e293b;
-    color: #fff;
+  .sidebar {
     position: sticky;
-    top: 0;
-    z-index: 10;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    top: 1rem;
+    height: calc(100vh - 2rem);
+    align-self: start;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 1rem;
+    background: linear-gradient(180deg, #ffffff 0%, #f9fcff 100%);
+    box-shadow: var(--shadow);
+    display: grid;
+    grid-template-rows: auto auto auto auto;
+    align-content: start;
+    gap: 0.85rem;
+    overflow-y: auto;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.55rem;
+    padding: 0.2rem 0.2rem 0.55rem;
+    border-bottom: 1px solid #e2e8f0;
   }
 
   .logo {
-    font-size: 1.4rem;
-  }
-
-  .name {
-    font-size: 1.15rem;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    width: 2.1rem;
+    height: 2.1rem;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    font-size: 1.2rem;
+    background: linear-gradient(140deg, #0ea5e9, #0284c7);
+    color: #ffffff;
+    box-shadow: 0 10px 24px rgba(14, 165, 233, 0.35);
   }
 
   .brand-copy {
     display: grid;
-    gap: 0.1rem;
+    gap: 0.15rem;
+  }
+
+  .name {
+    font-size: 1.02rem;
+    font-weight: 750;
+    letter-spacing: -0.01em;
   }
 
   .tagline {
-    font-size: 0.72rem;
-    color: #cbd5e1;
-    letter-spacing: 0.06em;
+    font-size: 0.68rem;
+    font-weight: 700;
     text-transform: uppercase;
-    font-weight: 600;
+    letter-spacing: 0.09em;
+    color: #64748b;
   }
 
-  .header-status {
+  .sidebar-nav {
+    display: grid;
+    gap: 0.55rem;
+  }
+
+  .workspace-link {
+    border: 1px solid #d7e3ef;
+    border-radius: 14px;
+    background: #ffffff;
+    cursor: pointer;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.65rem;
+    text-align: left;
+    padding: 0.58rem 0.65rem;
+    transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .workspace-link:hover {
+    transform: translateY(-1px);
+    border-color: #7dd3fc;
+    box-shadow: 0 10px 22px rgba(14, 116, 144, 0.14);
+  }
+
+  .workspace-link.active-link {
+    border-color: #0284c7;
+    background: linear-gradient(180deg, #f0f9ff 0%, #e0f2fe 100%);
+    box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.12);
+  }
+
+  .workspace-code {
+    min-width: 2.1rem;
+    height: 2.1rem;
+    border-radius: 10px;
+    display: inline-grid;
+    place-items: center;
+    font-size: 0.74rem;
+    font-weight: 760;
+    letter-spacing: 0.07em;
+    color: #0c4a6e;
+    background: #e0f2fe;
+  }
+
+  .workspace-copy {
+    display: grid;
+    gap: 0.12rem;
+    min-width: 0;
+  }
+
+  .workspace-copy strong {
+    font-size: 0.84rem;
+    color: #0f172a;
+  }
+
+  .workspace-copy small {
+    font-size: 0.74rem;
+    color: #64748b;
+    line-height: 1.25;
+  }
+
+  .sidebar-card {
+    border: 1px solid #dbe7f3;
+    border-radius: 14px;
+    padding: 0.75rem;
+    background: #ffffff;
+    display: grid;
+    gap: 0.42rem;
+  }
+
+  .card-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    font-weight: 700;
+    color: #64748b;
+  }
+
+  .card-value {
+    font-size: 0.92rem;
+    font-weight: 670;
+    color: #0f172a;
+    line-height: 1.3;
+    word-break: break-word;
+  }
+
+  .card-value.muted {
+    color: #334155;
+  }
+
+  .card-copy {
+    font-size: 0.78rem;
+    line-height: 1.4;
+    color: #64748b;
+  }
+
+  .sidebar-console-btn {
+    justify-content: center;
+    margin-top: 0.2rem;
+  }
+
+  .main-column {
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    background: linear-gradient(180deg, #fbfdff 0%, #ffffff 100%);
+    box-shadow: var(--shadow);
+    display: grid;
+    align-content: start;
+    gap: 0.7rem;
+    overflow: hidden;
+  }
+
+  .workspace-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1.15rem 1.5rem 0.55rem;
+  }
+
+  .workspace-eyebrow {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    font-weight: 720;
+    color: #0c4a6e;
+  }
+
+  h1 {
+    margin-top: 0.2rem;
+    font-size: 1.3rem;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+  }
+
+  .workspace-header-copy {
+    margin-top: 0.35rem;
+    color: var(--ink-soft);
+    font-size: 0.91rem;
+    max-width: 72ch;
+    line-height: 1.45;
+  }
+
+  .workspace-header-status {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
+    gap: 0.6rem;
+    padding-top: 0.08rem;
   }
 
   .status-pill {
@@ -1071,267 +1301,72 @@
     align-items: center;
     gap: 0.45rem;
     white-space: nowrap;
-    padding: 0.45rem 0.75rem;
+    padding: 0.44rem 0.74rem;
     border-radius: 999px;
-    font-size: 0.82rem;
-    font-weight: 600;
+    font-size: 0.8rem;
+    font-weight: 650;
   }
 
   .idle-pill {
-    background: #334155;
-    color: #e2e8f0;
+    background: #e2e8f0;
+    color: #334155;
   }
 
   .live-pill {
-    background: #1d4ed8;
-    color: #dbeafe;
+    background: #e0f2fe;
+    color: #0369a1;
   }
 
-  .workspace-rail {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 0.65rem;
-    padding: 0 1.5rem;
-  }
-
-  .workspace-tab {
-    border: 1px solid #d5deeb;
-    background: #ffffff;
-    color: #1e293b;
-    border-radius: 14px;
-    padding: 0.7rem 0.8rem;
-    text-align: left;
-    display: grid;
-    gap: 0.2rem;
-    cursor: pointer;
-    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.04);
-    transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
-  }
-
-  .workspace-tab strong {
-    font-size: 0.88rem;
-  }
-
-  .workspace-tab span {
-    color: #64748b;
-    font-size: 0.78rem;
-  }
-
-  .workspace-tab:hover {
-    border-color: #93c5fd;
-    box-shadow: 0 10px 24px rgba(37, 99, 235, 0.12);
-    transform: translateY(-1px);
-  }
-
-  .workspace-tab.active-tab {
-    border-color: #2563eb;
-    background: #eff6ff;
-  }
-
-  .workspace-content {
-    display: grid;
-    gap: 1rem;
-  }
-
-  :global(.svelecte.domain-select) {
-    --sv-control-bg: #ffffff;
-    --sv-border: 1px solid #cbd5e1;
-    --sv-border-radius: 10px;
-    --sv-general-padding: 6px;
-    --sv-item-selected-bg: #dbeafe;
-    --sv-item-btn-bg: #dbeafe;
-    --sv-item-btn-bg-hover: #bfdbfe;
-    --sv-item-btn-color: #1d4ed8;
-    --sv-item-btn-color-hover: #1e40af;
-    --sv-placeholder-color: #64748b;
-    --sv-icon-color: #475569;
-    --sv-icon-color-hover: #0f172a;
-    --sv-dropdown-bg: #ffffff;
-    --sv-dropdown-border: 1px solid #cbd5e1;
-    --sv-dropdown-shadow: 0 16px 36px rgba(15, 23, 42, 0.18);
-    --sv-dropdown-active-bg: #eff6ff;
-    --sv-dropdown-selected-bg: #2563eb;
-    min-width: 220px;
-  }
-
-  :global(.domain-select .sv-control) {
-    color: #0f172a;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-    transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
-  }
-
-  :global(.domain-select .sv-control:focus-within) {
-    border-color: #60a5fa;
-    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.28);
-  }
-
-  :global(.domain-select .sv-control--selection),
-  :global(.domain-select .sv-item--wrap.in-selection),
-  :global(.domain-select .sv-item--content),
-  :global(.domain-select input) {
-    color: #0f172a;
-    font-weight: 500;
-  }
-
-  :global(.domain-select input::placeholder) {
-    color: #64748b;
-    opacity: 1;
-  }
-
-  :global(.domain-select .sv_dropdown) {
-    color: #0f172a;
-  }
-
-  :global(.domain-select .sv-dropdown-scroll.has-items) {
-    padding: 6px;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown) {
-    color: #0f172a;
-    border-radius: 8px;
-    padding: 0.5rem 0.7rem;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown .sv-item--content) {
-    color: inherit;
-    font-weight: 500;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown:hover),
-  :global(.domain-select .sv-item--wrap.in-dropdown.sv-dd-item-active) {
-    color: #0f172a;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected) {
-    background: #1d4ed8;
-    color: #ffffff;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover),
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active) {
-    background: #1e40af;
-    color: #ffffff;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected .sv-item--content),
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover .sv-item--content),
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active .sv-item--content) {
-    color: #ffffff;
-  }
-
-  :global(.domain-select .sv-item--wrap.in-dropdown.is-disabled) {
-    color: #94a3b8;
-    opacity: 1;
-  }
-
-  :global(.action-btn) {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.4rem 1rem;
-    border-radius: 10px;
-    border: 1px solid transparent;
-    font-size: 0.9rem;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 0.15s, border-color 0.15s, color 0.15s;
-  }
-
-  :global(.primary-btn) {
-    background: #3b82f6;
-    color: #fff;
-  }
-
-  :global(.primary-btn:hover) {
-    background: #2563eb;
-  }
-
-  :global(.secondary-btn) {
-    background: #e2e8f0;
-    border-color: #cbd5e1;
-    color: #1e293b;
-  }
-
-  :global(.secondary-btn:hover) {
-    background: #cbd5e1;
-  }
-
-  :global(.danger-btn) {
-    background: #fff1f2;
-    border-color: #fecdd3;
-    color: #be123c;
-  }
-
-  :global(.danger-btn:hover) {
-    background: #ffe4e6;
-  }
-
-  :global(.console-btn) {
-    background: #0f172a;
-    border-color: #334155;
-    color: #cbd5e1;
-  }
-
-  :global(.console-btn:hover) {
-    background: #111f36;
-    border-color: #475569;
-  }
-
-  :global(.console-btn[aria-pressed='true']) {
-    background: #1d4ed8;
-    border-color: #60a5fa;
-    color: #dbeafe;
-  }
-
-  :global(.action-btn:disabled) {
-    background: #94a3b8;
-    border-color: #94a3b8;
-    color: #e2e8f0;
-    cursor: wait;
-  }
-
-  :global(.button-spinner) {
-    width: 0.9rem;
-    height: 0.9rem;
-    border-radius: 999px;
-    border: 2px solid rgba(255, 255, 255, 0.35);
-    border-top-color: #fff;
-    animation: spin 0.8s linear infinite;
-  }
-
-  :global(.subtle-spinner) {
-    border-color: rgba(15, 23, 42, 0.18);
-    border-top-color: currentColor;
-  }
-
-  .header-status .pulse {
-    width: 0.55rem;
-    height: 0.55rem;
+  .status-pill .pulse {
+    width: 0.5rem;
+    height: 0.5rem;
     border-radius: 999px;
     background: currentColor;
     animation: status-pulse 1.1s ease-in-out infinite;
   }
 
+  .toast {
+    margin: 0 1.5rem;
+    border: 1px solid #bae6fd;
+    background: #f0f9ff;
+    color: #0c4a6e;
+    border-radius: 12px;
+    text-align: center;
+    padding: 0.5rem 0.8rem;
+    font-size: 0.85rem;
+  }
+
+  .error-banner {
+    margin: 0 1.5rem;
+    border: 1px solid #fecaca;
+    border-radius: 12px;
+    background: #fff1f2;
+    color: #b91c1c;
+    padding: 0.65rem 0.8rem;
+    font-size: 0.87rem;
+  }
+
   .sync-console {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: min(48vh, 420px);
-    display: flex;
-    flex-direction: column;
+    margin: 0 1.5rem;
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    border: 1px solid transparent;
+    border-radius: 14px;
     background: radial-gradient(circle at top right, #12243f 0%, #08111d 42%, #040b12 100%);
     color: #e2e8f0;
-    border-bottom: 1px solid #1f3b56;
-    transform: translateY(calc(-100% - 16px));
-    transition: transform 220ms cubic-bezier(0.26, 0.82, 0.32, 1), box-shadow 220ms ease;
-    box-shadow: none;
-    z-index: 35;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: max-height 240ms ease, opacity 180ms ease, transform 220ms ease, border-color 220ms ease;
   }
 
   .sync-console.open {
+    max-height: min(50vh, 450px);
+    opacity: 1;
     transform: translateY(0);
-    box-shadow: 0 18px 40px rgba(2, 8, 23, 0.62);
+    border-color: #1f3b56;
+    pointer-events: auto;
+    box-shadow: 0 18px 40px rgba(2, 8, 23, 0.45);
   }
 
   .console-toolbar {
@@ -1352,7 +1387,7 @@
   }
 
   .console-title {
-    font-size: 0.86rem;
+    font-size: 0.84rem;
     letter-spacing: 0.08em;
     text-transform: uppercase;
     color: #bfdbfe;
@@ -1360,7 +1395,7 @@
   }
 
   .console-meta {
-    font-size: 0.78rem;
+    font-size: 0.76rem;
     color: #94a3b8;
     white-space: nowrap;
     overflow: hidden;
@@ -1380,7 +1415,7 @@
     background: rgba(15, 23, 42, 0.35);
     color: #dbeafe;
     font-size: 0.76rem;
-    font-weight: 600;
+    font-weight: 620;
     cursor: pointer;
     transition: background 120ms ease, border-color 120ms ease;
   }
@@ -1391,11 +1426,11 @@
   }
 
   .console-output {
-    flex: 1;
+    max-height: 320px;
     overflow-y: auto;
     padding: 0.7rem 0.8rem 0.9rem;
-    font-family: 'Cascadia Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
-    font-size: 0.8rem;
+    font-family: 'JetBrains Mono', 'Cascadia Mono', Consolas, 'Courier New', monospace;
+    font-size: 0.78rem;
     line-height: 1.5;
   }
 
@@ -1448,51 +1483,254 @@
     color: #fca5a5;
   }
 
-  .toast {
+  .workspace-content {
+    display: grid;
+    gap: 1rem;
+    animation: stage-enter 220ms ease;
+    padding-bottom: 1rem;
+  }
+
+  :global(.svelecte.domain-select) {
+    --sv-control-bg: #ffffff;
+    --sv-border: 1px solid #cbd5e1;
+    --sv-border-radius: 10px;
+    --sv-general-padding: 6px;
+    --sv-item-selected-bg: #dbeafe;
+    --sv-item-btn-bg: #dbeafe;
+    --sv-item-btn-bg-hover: #bfdbfe;
+    --sv-item-btn-color: #1d4ed8;
+    --sv-item-btn-color-hover: #1e40af;
+    --sv-placeholder-color: #64748b;
+    --sv-icon-color: #475569;
+    --sv-icon-color-hover: #0f172a;
+    --sv-dropdown-bg: #ffffff;
+    --sv-dropdown-border: 1px solid #cbd5e1;
+    --sv-dropdown-shadow: 0 16px 36px rgba(15, 23, 42, 0.18);
+    --sv-dropdown-active-bg: #eff6ff;
+    --sv-dropdown-selected-bg: #2563eb;
+    min-width: 220px;
+  }
+
+  :global(.domain-select .sv-control) {
+    color: #0f172a;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  }
+
+  :global(.domain-select .sv-control:focus-within) {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.24);
+  }
+
+  :global(.domain-select .sv-control--selection),
+  :global(.domain-select .sv-item--wrap.in-selection),
+  :global(.domain-select .sv-item--content),
+  :global(.domain-select input) {
+    color: #0f172a;
+    font-weight: 500;
+  }
+
+  :global(.domain-select input::placeholder) {
+    color: #64748b;
+    opacity: 1;
+  }
+
+  :global(.domain-select .sv_dropdown) {
+    color: #0f172a;
+  }
+
+  :global(.domain-select .sv-dropdown-scroll.has-items) {
+    padding: 6px;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown) {
+    color: #0f172a;
+    border-radius: 8px;
+    padding: 0.5rem 0.7rem;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown .sv-item--content) {
+    color: inherit;
+    font-weight: 500;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown:hover),
+  :global(.domain-select .sv-item--wrap.in-dropdown.sv-dd-item-active) {
+    color: #0f172a;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected) {
+    background: #0284c7;
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active) {
+    background: #0369a1;
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected .sv-item--content),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected:hover .sv-item--content),
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-selected.sv-dd-item-active .sv-item--content) {
+    color: #ffffff;
+  }
+
+  :global(.domain-select .sv-item--wrap.in-dropdown.is-disabled) {
+    color: #94a3b8;
+    opacity: 1;
+  }
+
+  :global(.action-btn) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.4rem 1rem;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    font-size: 0.86rem;
+    font-weight: 620;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  :global(.primary-btn) {
+    background: #0284c7;
+    color: #fff;
+  }
+
+  :global(.primary-btn:hover) {
+    background: #0369a1;
+  }
+
+  :global(.secondary-btn) {
+    background: #e2e8f0;
+    border-color: #cbd5e1;
+    color: #1e293b;
+  }
+
+  :global(.secondary-btn:hover) {
+    background: #cbd5e1;
+  }
+
+  :global(.danger-btn) {
+    background: #fff1f2;
+    border-color: #fecdd3;
+    color: #be123c;
+  }
+
+  :global(.danger-btn:hover) {
+    background: #ffe4e6;
+  }
+
+  :global(.console-btn) {
     background: #0f172a;
+    border-color: #334155;
+    color: #cbd5e1;
+  }
+
+  :global(.console-btn:hover) {
+    background: #111f36;
+    border-color: #475569;
+  }
+
+  :global(.console-btn[aria-pressed='true']) {
+    background: #075985;
+    border-color: #38bdf8;
+    color: #e0f2fe;
+  }
+
+  :global(.action-btn:disabled) {
+    background: #94a3b8;
+    border-color: #94a3b8;
     color: #e2e8f0;
-    text-align: center;
-    padding: 0.5rem 1rem;
-    font-size: 0.85rem;
+    cursor: wait;
   }
 
-  .error-banner {
-    background: #fee2e2;
-    color: #b91c1c;
-    padding: 0.75rem 1.5rem;
-    font-size: 0.9rem;
-    border-bottom: 1px solid #fecaca;
+  :global(.button-spinner) {
+    width: 0.9rem;
+    height: 0.9rem;
+    border-radius: 999px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    animation: spin 0.8s linear infinite;
   }
 
-  @media (max-width: 720px) {
-    header {
-      align-items: stretch;
+  :global(.subtle-spinner) {
+    border-color: rgba(15, 23, 42, 0.18);
+    border-top-color: currentColor;
+  }
+
+  :global(.cards) {
+    margin-top: 0.25rem;
+  }
+
+  @media (max-width: 1180px) {
+    .app-shell {
+      grid-template-columns: 260px minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 960px) {
+    .app-shell {
+      grid-template-columns: 1fr;
       gap: 0.85rem;
+      padding: 0.75rem;
     }
 
-    .brand {
-      justify-content: flex-start;
+    .sidebar {
+      position: static;
+      height: auto;
+      max-height: none;
     }
 
-    .header-status {
+    .sidebar-nav {
+      display: flex;
+      overflow-x: auto;
+      padding-bottom: 0.25rem;
+      gap: 0.5rem;
+      scrollbar-width: thin;
+    }
+
+    .workspace-link {
+      min-width: 220px;
+      flex: 0 0 auto;
+    }
+
+    .workspace-header {
       flex-direction: column;
       align-items: stretch;
+      gap: 0.7rem;
     }
 
-    .workspace-rail {
-      padding-inline: 1rem;
-    }
-
-    .workspace-rail {
-      grid-template-columns: 1fr;
-    }
-
-    :global(.action-btn) {
-      justify-content: center;
+    .workspace-header-status {
+      align-self: flex-start;
     }
 
     .sync-console {
-      height: min(62vh, 460px);
+      max-width: 100%;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .workspace-header,
+    .toast,
+    .error-banner,
+    .sync-console {
+      margin-inline: 1rem;
+      padding-inline: 0.9rem;
+    }
+
+    .workspace-header {
+      padding-block: 1rem 0.45rem;
+    }
+
+    h1 {
+      font-size: 1.12rem;
+    }
+
+    .workspace-header-copy {
+      font-size: 0.84rem;
     }
 
     .console-toolbar {
@@ -1510,15 +1748,14 @@
     }
 
     .console-line {
-      grid-template-columns: 74px 74px 58px minmax(0, 1fr);
-      gap: 0.45rem;
-      font-size: 0.76rem;
+      grid-template-columns: 68px 62px 54px minmax(0, 1fr);
+      gap: 0.38rem;
+      font-size: 0.74rem;
     }
-  }
 
-  /* Section spacing above cards */
-  :global(.cards) {
-    margin-top: 0.25rem;
+    :global(.action-btn) {
+      justify-content: center;
+    }
   }
 
   @keyframes spin {
@@ -1536,6 +1773,18 @@
 
     50% {
       transform: scale(1.15);
+      opacity: 1;
+    }
+  }
+
+  @keyframes stage-enter {
+    from {
+      transform: translateY(6px);
+      opacity: 0;
+    }
+
+    to {
+      transform: translateY(0);
       opacity: 1;
     }
   }

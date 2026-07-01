@@ -16,15 +16,15 @@
     sources = [],
     failures = [],
     trend = [],
-    onSelectDomain = () => {},
-    onBackToOverview = () => {}
+    onSelectDomain = () => {}
   } = $props()
 
   let domainValue = $state('')
 
   $effect(() => {
-    if (domainValue !== selectedDomain) {
-      domainValue = selectedDomain
+    const normalizedDomain = domains.includes(selectedDomain) ? selectedDomain : ''
+    if (domainValue !== normalizedDomain) {
+      domainValue = normalizedDomain
     }
   })
 
@@ -40,7 +40,9 @@
     <div>
       <p class="section-eyebrow">Domain view</p>
       <h1>Investigate a single domain</h1>
-      <p class="section-copy">Choose a domain, then inspect authentication, policy impact, sources, and failure details.</p>
+      <p class="section-copy">
+        Choose a domain here, then inspect authentication, policy impact, sources, and failure details.
+      </p>
     </div>
 
     <div class="domain-header-controls">
@@ -56,9 +58,6 @@
           />
         </div>
       {/if}
-      <button class="action-btn secondary-btn" onclick={onBackToOverview}>
-        Back to fleet overview
-      </button>
     </div>
   </div>
 

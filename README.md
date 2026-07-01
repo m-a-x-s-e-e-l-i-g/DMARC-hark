@@ -66,6 +66,9 @@ DMARC-hark/
 docker compose --env-file docker.env up --build
 ```
 
+Backend service env vars (including `IMAP_HOST`, `IMAP_USER`, `IMAP_PASS`) are now read from `docker.env` directly by Compose, so ingest does not break if `--env-file` is accidentally omitted.
+Keep `--env-file docker.env` in your command when you want Compose interpolation values from `docker.env` (for example custom published ports like `FRONTEND_PORT` / `BACKEND_PORT`).
+
 Open **http://localhost:8080** in your browser.
 
 If `8080` or `5000` are already in use, set `FRONTEND_PORT` and/or `BACKEND_PORT` in `docker.env` before running Compose.
