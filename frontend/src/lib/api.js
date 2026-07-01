@@ -11,6 +11,8 @@ async function request(path, options = {}) {
 
 export const getDomains = () => request('/domains')
 
+export const getOverview = () => request('/overview')
+
 export const getDomainSummary = (domain) =>
   request(`/domain/${encodeURIComponent(domain)}/summary`)
 

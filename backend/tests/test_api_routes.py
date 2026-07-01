@@ -116,6 +116,20 @@ def test_domains_route_available_with_and_without_api_prefix():
         restore_db_env(previous_db_path, previous_db_backend)
 
 
+def test_overview_route_available_with_and_without_api_prefix():
+    client, previous_db_path, previous_db_backend = create_test_client()
+    try:
+        direct = client.get("/overview")
+        prefixed = client.get("/api/overview")
+
+        assert direct.status_code == 200
+        assert prefixed.status_code == 200
+        assert direct.get_json() == prefixed.get_json()
+    finally:
+        client = None
+        restore_db_env(previous_db_path, previous_db_backend)
+
+
 def test_ingest_status_route_available_with_and_without_api_prefix():
     client, previous_db_path, previous_db_backend = create_test_client()
     try:
@@ -165,6 +179,47 @@ def test_domain_summary_uses_dmarc_alignment_not_both_checks():
         assert payload["failing_source_count"] == 1
         assert payload["policy"]["policy_p"] == "quarantine"
         assert payload["policy"]["policy_sp"] == "reject"
+    finally:
+        client = None
+        restore_db_env(previous_db_path, previous_db_backend)
+
+
+def test_overview_returns_domain_health_snapshot():
+    client, previous_db_path, previous_db_backend = create_test_client()
+    try:
+        seed_domain(client)
+
+        response = client.get("/api/overview")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+
+        totals = payload["totals"]
+        assert totals["domain_count"] == 1
+        assert totals["report_count"] == 1
+        assert totals["total_count"] == 8
+        assert totals["pass_count"] == 5
+        assert totals["fail_count"] == 3
+        assert totals["pass_rate"] == 62.5
+        assert totals["fail_rate"] == 37.5
+        assert totals["protected_count"] == 3
+        assert totals["protected_rate"] == 37.5
+        assert totals["failing_source_count"] == 1
+        assert totals["critical_domains"] == 1
+        assert totals["watch_domains"] == 0
+        assert totals["healthy_domains"] == 0
+        assert totals["no_data_domains"] == 0
+
+        domain_overview = payload["domains"][0]
+        assert domain_overview["domain"] == "example.com"
+        assert domain_overview["status"] == "critical"
+        assert domain_overview["report_count"] == 1
+        assert domain_overview["total_count"] == 8
+        assert domain_overview["pass_rate"] == 62.5
+        assert domain_overview["fail_rate"] == 37.5
+        assert domain_overview["failing_source_count"] == 1
+        assert domain_overview["policy"]["policy_p"] == "quarantine"
+        assert domain_overview["latest_report"]["report_id"] == "report-1"
     finally:
         client = None
         restore_db_env(previous_db_path, previous_db_backend)
@@ -333,9 +388,11 @@ def test_ingest_logs_returns_events_for_latest_run():
 if __name__ == "__main__":
     tests = [
         test_domains_route_available_with_and_without_api_prefix,
+        test_overview_route_available_with_and_without_api_prefix,
         test_ingest_status_route_available_with_and_without_api_prefix,
         test_ingest_logs_route_available_with_and_without_api_prefix,
         test_domain_summary_uses_dmarc_alignment_not_both_checks,
+        test_overview_returns_domain_health_snapshot,
         test_stop_ingest_returns_conflict_when_nothing_is_running,
         test_stop_ingest_reconciles_stale_running_row,
         test_ingest_status_reconciles_stale_running_row,

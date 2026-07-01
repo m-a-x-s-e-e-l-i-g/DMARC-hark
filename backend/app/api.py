@@ -60,6 +60,22 @@ def _db():
     return get_db(db_path, db_backend="clickhouse")
 
 
+def _classify_domain_health(total_count, fail_rate, fail_count, failing_source_count, protected_rate):
+    if total_count <= 0:
+        return "no_data"
+
+    if fail_rate >= 30 or fail_count >= 100:
+        return "critical"
+
+    if fail_rate >= 10 or fail_count >= 20 or failing_source_count >= 3:
+        return "watch"
+
+    if fail_count > 0 and protected_rate < fail_rate:
+        return "watch"
+
+    return "healthy"
+
+
 def _reconcile_stale_running_run(conn, live_worker=None):
     """Cancel a dangling running row when no ingest worker thread is alive."""
     if live_worker is None:
@@ -258,6 +274,116 @@ def domains():
     conn = _db()
     try:
         return jsonify(get_all_domains(conn))
+    finally:
+        conn.close()
+
+
+@api_route("/overview", methods=["GET"])
+def overview():
+    conn = _db()
+    try:
+        domain_rows = get_all_domains(conn)
+        domains = []
+        totals = {
+            "domain_count": 0,
+            "report_count": 0,
+            "total_count": 0,
+            "pass_count": 0,
+            "fail_count": 0,
+            "protected_count": 0,
+            "failing_source_count": 0,
+            "healthy_domains": 0,
+            "watch_domains": 0,
+            "critical_domains": 0,
+            "no_data_domains": 0,
+        }
+
+        for domain_row in domain_rows:
+            domain = domain_row.get("domain")
+            if not domain:
+                continue
+
+            summary = get_domain_summary(conn, domain) or {}
+            latest_report = get_latest_report_metadata(conn, domain)
+
+            total_count = summary.get("total_count") or 0
+            pass_count = summary.get("pass_count") or 0
+            fail_count = summary.get("fail_count") or 0
+            protected_count = summary.get("protected_count") or 0
+            failing_source_count = summary.get("failing_source_count") or 0
+            report_count = summary.get("report_count") or domain_row.get("report_count") or 0
+
+            pass_rate = round((pass_count / total_count) * 100, 2) if total_count else 0
+            fail_rate = round((fail_count / total_count) * 100, 2) if total_count else 0
+            protected_rate = round((protected_count / total_count) * 100, 2) if total_count else 0
+
+            status = _classify_domain_health(
+                total_count=total_count,
+                fail_rate=fail_rate,
+                fail_count=fail_count,
+                failing_source_count=failing_source_count,
+                protected_rate=protected_rate,
+            )
+
+            domain_data = {
+                "domain": domain,
+                "report_count": report_count,
+                "total_count": total_count,
+                "pass_count": pass_count,
+                "fail_count": fail_count,
+                "pass_rate": pass_rate,
+                "fail_rate": fail_rate,
+                "protected_count": protected_count,
+                "protected_rate": protected_rate,
+                "failing_source_count": failing_source_count,
+                "status": status,
+                "policy": summary.get("policy") or {},
+                "latest_report": latest_report,
+            }
+            domains.append(domain_data)
+
+            totals["report_count"] += report_count
+            totals["total_count"] += total_count
+            totals["pass_count"] += pass_count
+            totals["fail_count"] += fail_count
+            totals["protected_count"] += protected_count
+            totals["failing_source_count"] += failing_source_count
+
+            if status == "critical":
+                totals["critical_domains"] += 1
+            elif status == "watch":
+                totals["watch_domains"] += 1
+            elif status == "healthy":
+                totals["healthy_domains"] += 1
+            else:
+                totals["no_data_domains"] += 1
+
+        totals["domain_count"] = len(domains)
+        total_messages = totals["total_count"]
+        totals["pass_rate"] = round((totals["pass_count"] / total_messages) * 100, 2) if total_messages else 0
+        totals["fail_rate"] = round((totals["fail_count"] / total_messages) * 100, 2) if total_messages else 0
+        totals["protected_rate"] = round((totals["protected_count"] / total_messages) * 100, 2) if total_messages else 0
+
+        status_priority = {
+            "critical": 0,
+            "watch": 1,
+            "healthy": 2,
+            "no_data": 3,
+        }
+        domains.sort(
+            key=lambda row: (
+                status_priority.get(row.get("status"), 99),
+                -(row.get("fail_rate") or 0),
+                -(row.get("fail_count") or 0),
+                -(row.get("total_count") or 0),
+                row.get("domain") or "",
+            )
+        )
+
+        return jsonify({
+            "totals": totals,
+            "domains": domains,
+        })
     finally:
         conn.close()
 

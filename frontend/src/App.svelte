@@ -3,6 +3,7 @@
   import Svelecte from 'svelecte'
   import {
     getDomains,
+    getOverview,
     getDomainSummary,
     getDomainSources,
     getDomainFailures,
@@ -22,6 +23,7 @@
   import IngestHistory from './lib/IngestHistory.svelte'
   import ReportExplainer from './lib/ReportExplainer.svelte'
   import GeoPanel from './lib/GeoPanel.svelte'
+  import GlobalOverview from './lib/GlobalOverview.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
   const MAX_CONSOLE_LINES = 500
@@ -31,6 +33,7 @@
 
   let domains = $state([])
   let selectedDomain = $state('')
+  let overview = $state({ totals: {}, domains: [] })
   let summary = $state(null)
   let sources = $state([])
   let failures = $state([])
@@ -94,7 +97,7 @@
       preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
     }
 
-    await Promise.all([loadDomains(), loadIngestState({ refreshData: false })])
+    await Promise.all([loadDomains(), loadOverview(), loadIngestState({ refreshData: false })])
     if (selectedDomain) {
       lastLoadedDomain = selectedDomain
       await loadDomainData(selectedDomain)
@@ -480,6 +483,21 @@
     }
   }
 
+  async function loadOverview({ background = false } = {}) {
+    try {
+      const data = await getOverview()
+      overview = {
+        totals: data?.totals ?? {},
+        domains: Array.isArray(data?.domains) ? data.domains : []
+      }
+    } catch (e) {
+      if (background) {
+        return
+      }
+      error = `Failed to load overview: ${e.message}`
+    }
+  }
+
   function setSelectedDomain(domain, { persist = true } = {}) {
     selectedDomain = domain
     preferredDomain = domain
@@ -540,7 +558,10 @@
 
     liveRefreshBusy = true
     try {
-      await loadDomains({ background: true })
+      await Promise.all([
+        loadDomains({ background: true }),
+        loadOverview({ background: true })
+      ])
 
       if (selectedDomain && domains.includes(selectedDomain)) {
         await loadDomainData(selectedDomain, { background: true })
@@ -599,7 +620,7 @@
         if (latestRun) {
           setIngestStatus(formatIngestStatus(latestRun))
         }
-        await loadDomains()
+        await Promise.all([loadDomains(), loadOverview()])
         if (selectedDomain) {
           await loadDomainData(selectedDomain)
         }
@@ -735,8 +756,10 @@
       trend = []
       ingestRuns = []
       lastCompletedIngest = null
+      overview = { totals: {}, domains: [] }
       updateConsoleRunId(null)
       await loadDomains()
+      await loadOverview()
       await loadIngestState({ refreshData: false })
       setIngestStatus(res.message ?? 'Database emptied.')
     } catch (e) {
@@ -865,6 +888,12 @@
     runs={ingestRuns}
     lastCompletedRun={lastCompletedIngest}
     {ingestRunning}
+  />
+
+  <GlobalOverview
+    {overview}
+    {selectedDomain}
+    onSelectDomain={(domain) => setSelectedDomain(domain)}
   />
 
   {#if loading}
