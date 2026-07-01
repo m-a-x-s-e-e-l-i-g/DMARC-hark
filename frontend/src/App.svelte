@@ -10,7 +10,6 @@
     getIngestStatus,
     triggerIngest,
     stopIngest,
-    resetDatabase,
     getIngestLogs,
     getIngestStreamUrl
   } from './lib/api.js'
@@ -28,7 +27,6 @@
   const WORKSPACES = [
     {
       id: 'overview',
-      code: 'OV',
       label: 'Fleet overview',
       short: 'Cross-domain risk visibility',
       heading: 'Monitor every domain in one place',
@@ -36,7 +34,6 @@
     },
     {
       id: 'domain',
-      code: 'DI',
       label: 'Domain investigation',
       short: 'Single-domain diagnostics',
       heading: 'Investigate one domain at a time',
@@ -44,7 +41,6 @@
     },
     {
       id: 'ingest',
-      code: 'IO',
       label: 'Ingestion operations',
       short: 'Sync controls and run history',
       heading: 'Operate mailbox sync safely',
@@ -71,7 +67,6 @@
   let lastCompletedIngest = $state(null)
   let stopRequested = $state(false)
   let stopBusy = $state(false)
-  let resetBusy = $state(false)
   let ingestConsoleOpen = $state(false)
   let ingestConsoleLines = $state([])
   let ingestConsoleRunId = $state(null)
@@ -851,41 +846,6 @@
     }
   }
 
-  async function handleResetDatabase() {
-    if (resetBusy || ingestRunning) return
-
-    const confirmed = window.confirm(
-      'Empty the database? This removes all imported reports, message history, and ingest runs.'
-    )
-    if (!confirmed) {
-      return
-    }
-
-    resetBusy = true
-    error = null
-
-    try {
-      const res = await resetDatabase()
-      clearSelectedDomain()
-      summary = null
-      sources = []
-      failures = []
-      trend = []
-      ingestRuns = []
-      lastCompletedIngest = null
-      overview = { totals: {}, domains: [] }
-      updateConsoleRunId(null)
-      await loadDomains()
-      await loadOverview()
-      await loadIngestState({ refreshData: false })
-      setIngestStatus(res.message ?? 'Database emptied.')
-    } catch (e) {
-      setIngestStatus(`Unable to empty the database: ${e.message}`)
-    } finally {
-      resetBusy = false
-    }
-  }
-
   function openWorkspace(workspaceId) {
     activeWorkspace = normalizeWorkspace(workspaceId)
   }
@@ -916,7 +876,28 @@
           class:active-link={activeWorkspace === workspace.id}
           onclick={() => openWorkspace(workspace.id)}
         >
-          <span class="workspace-code">{workspace.code}</span>
+          <span class="workspace-code" aria-hidden="true">
+            {#if workspace.id === 'overview'}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <circle cx="12" cy="12" r="8"></circle>
+                <path d="M4 12h16"></path>
+                <path d="M12 4c2.5 2.2 4 5 4 8s-1.5 5.8-4 8c-2.5-2.2-4-5-4-8s1.5-5.8 4-8Z"></path>
+              </svg>
+            {:else if workspace.id === 'domain'}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <circle cx="11" cy="11" r="5.5"></circle>
+                <path d="m16 16 4 4"></path>
+                <circle cx="11" cy="11" r="1.2" fill="currentColor" stroke="none"></circle>
+              </svg>
+            {:else}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <path d="M4 7h10"></path>
+                <path d="m11 4 3 3-3 3"></path>
+                <path d="M20 17H10"></path>
+                <path d="m13 14-3 3 3 3"></path>
+              </svg>
+            {/if}
+          </span>
           <span class="workspace-copy">
             <strong>{workspace.label}</strong>
             <small>{workspace.short}</small>
@@ -949,7 +930,7 @@
       >
         {ingestConsoleOpen ? 'Hide sync console' : 'Show sync console'}
       </button>
-      <p class="card-copy">Console visibility is global, while start/stop/reset controls stay in Ingestion operations.</p>
+      <p class="card-copy">Console visibility is global, while start/stop controls stay in Ingestion operations.</p>
     </section>
   </aside>
 
@@ -1049,11 +1030,9 @@
           {ingestRunning}
           {stopRequested}
           {stopBusy}
-          {resetBusy}
           syncButtonLabel={formatSyncButtonLabel()}
           onStartIngest={handleIngest}
           onStopIngest={handleStopIngest}
-          onResetDatabase={handleResetDatabase}
         />
       {/if}
     </main>
@@ -1186,15 +1165,28 @@
 
   .workspace-code {
     min-width: 2.1rem;
+    width: 2.1rem;
     height: 2.1rem;
     border-radius: 10px;
     display: inline-grid;
     place-items: center;
-    font-size: 0.74rem;
-    font-weight: 760;
-    letter-spacing: 0.07em;
     color: #0c4a6e;
     background: #e0f2fe;
+  }
+
+  .workspace-code svg {
+    width: 1.08rem;
+    height: 1.08rem;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .workspace-link.active-link .workspace-code {
+    background: #bae6fd;
+    color: #075985;
   }
 
   .workspace-copy {

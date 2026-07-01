@@ -233,6 +233,10 @@ def _ingest_parse_worker_count():
     return max(1, min(workers, 16))
 
 
+def _should_delete_processed_messages():
+    return os.environ.get("IMAP_DELETE_PROCESSED", "1").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _extract_reports_from_message(raw_email, message_uid, cancel_event=None):
     parsed_reports = []
     saw_attachment = False
@@ -318,7 +322,8 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
     password = config["IMAP_PASS"]
     folder = config.get("IMAP_FOLDER", "INBOX")
 
-    stats = {"fetched": 0, "imported": 0, "skipped": 0, "errors": 0, "cancelled": False}
+    stats = {"fetched": 0, "imported": 0, "skipped": 0, "errors": 0, "deleted": 0, "cancelled": False}
+    delete_processed_messages = _should_delete_processed_messages()
 
     conn = init_db(db_path, db_backend=db_backend)
     mail = None
@@ -359,6 +364,16 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
             f"Processing attachments with {parse_workers} background parser worker(s).",
             stage="scheduler",
         )
+        if delete_processed_messages:
+            log_event(
+                "Processed mailbox messages will be deleted after successful import.",
+                stage="scheduler",
+            )
+        else:
+            log_event(
+                "Processed mailbox messages will be kept (mark-as-seen only).",
+                stage="scheduler",
+            )
 
         completed_messages = 0
 
@@ -485,6 +500,22 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                         stage="fetch",
                     )
 
+                    if delete_processed_messages:
+                        delete_status, _ = mail.store(msg_id, "+FLAGS", "\\Deleted")
+                        if delete_status != "OK":
+                            stats["errors"] += 1
+                            log_event(
+                                f"Processed message UID {message_uid}, but failed to mark it for deletion.",
+                                level="warning",
+                                stage="fetch",
+                            )
+                        else:
+                            stats["deleted"] += 1
+                            log_event(
+                                f"Marked processed message UID {message_uid} for deletion.",
+                                stage="fetch",
+                            )
+
         max_in_flight = max(2, parse_workers * 2)
         with ThreadPoolExecutor(max_workers=parse_workers, thread_name_prefix="dmarc-parse") as parser_pool:
             parse_jobs = {}
@@ -540,6 +571,29 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
         log_event(f"Unable to complete IMAP sync: {exc}", level="error", stage="imap")
     finally:
         if mail is not None:
+            if delete_processed_messages and stats["deleted"] > 0:
+                try:
+                    expunge_status, _ = mail.expunge()
+                    if expunge_status == "OK":
+                        log_event(
+                            f"Mailbox expunge removed {stats['deleted']} processed message(s).",
+                            stage="summary",
+                        )
+                    else:
+                        stats["errors"] += 1
+                        log_event(
+                            "Mailbox expunge failed after marking messages for deletion.",
+                            level="warning",
+                            stage="summary",
+                        )
+                except Exception as exc:
+                    stats["errors"] += 1
+                    log_event(
+                        f"Mailbox expunge failed: {exc}",
+                        level="warning",
+                        stage="summary",
+                    )
+
             try:
                 mail.logout()
                 log_event("Disconnected from IMAP server.", stage="imap")
@@ -554,7 +608,7 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                 (
                     "Mailbox sync finished. "
                     f"fetched={stats['fetched']}, imported={stats['imported']}, "
-                    f"skipped={stats['skipped']}, errors={stats['errors']}"
+                    f"skipped={stats['skipped']}, deleted={stats['deleted']}, errors={stats['errors']}"
                 ),
                 level=summary_level,
                 stage="summary",

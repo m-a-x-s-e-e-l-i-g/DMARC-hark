@@ -41,6 +41,10 @@ def _geo_lookup_workers():
         return 2
 
 
+def _allow_database_reset():
+    return os.environ.get("ALLOW_DB_RESET", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
 _GEO_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=_geo_lookup_workers())
 _GEO_LOOKUP_PENDING = set()
 _GEO_LOOKUP_PENDING_LOCK = threading.Lock()
@@ -598,6 +602,11 @@ def ingest_stop():
 
 @api_route("/database/reset", methods=["POST"])
 def database_reset():
+    if not _allow_database_reset():
+        return jsonify({
+            "error": "Database reset is disabled in production mode",
+        }), 403
+
     conn = _db()
     try:
         live_worker = is_ingest_running()

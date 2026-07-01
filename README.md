@@ -95,6 +95,7 @@ For Docker Compose, configure these values in `docker.env` at repo root:
 | `IMAP_USER` | Mailbox username / email | – |
 | `IMAP_PASS` | Mailbox password | – |
 | `IMAP_FOLDER` | Folder to watch | `INBOX` |
+| `IMAP_DELETE_PROCESSED` | Delete processed mailbox messages (`SEEN` -> `\\Deleted` + expunge) after successful processing (`1`/`0`) | `1` |
 | `INGEST_PARSE_WORKERS` | Background parser worker count per ingest run (min 1, max 16) | `4` |
 | `CLICKHOUSE_HOST` | ClickHouse host | `localhost` |
 | `CLICKHOUSE_PORT` | ClickHouse HTTP port | `8123` |
@@ -107,6 +108,7 @@ For Docker Compose, configure these values in `docker.env` at repo root:
 | `ENABLE_IP_GEOLOOKUP` | Enable IP geolocation enrichment on source rows (`1`/`0`) | `1` |
 | `ENABLE_IP_GEOLOOKUP_LIVE` | Block request on uncached geo lookups (`1`) or queue them in background (`0`) | `0` |
 | `IP_GEOLOOKUP_WORKERS` | Background worker count for queued geo lookups | `2` |
+| `ALLOW_DB_RESET` | Allow destructive `/database/reset` endpoint (`1` to enable). Keep `0` in production. | `0` |
 
 If missing, regenerate from `docker.env.example`.
 

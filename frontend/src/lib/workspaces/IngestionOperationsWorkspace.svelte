@@ -7,11 +7,9 @@
     ingestRunning = false,
     stopRequested = false,
     stopBusy = false,
-    resetBusy = false,
     syncButtonLabel = 'Start sync',
     onStartIngest = () => {},
-    onStopIngest = () => {},
-    onResetDatabase = () => {}
+    onStopIngest = () => {}
   } = $props()
 </script>
 
@@ -45,17 +43,6 @@
           <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
         {/if}
         {stopRequested ? 'Stopping...' : 'Stop sync'}
-      </button>
-      <button
-        onclick={onResetDatabase}
-        class="action-btn danger-btn"
-        disabled={ingestRunning || resetBusy}
-        aria-busy={resetBusy}
-      >
-        {#if resetBusy}
-          <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
-        {/if}
-        Empty database
       </button>
     </div>
   </div>
