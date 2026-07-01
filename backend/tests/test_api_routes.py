@@ -1,28 +1,33 @@
 import os
 import sys
-import tempfile
 
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.database import create_ingest_event, create_ingest_run, get_db, insert_record, insert_report
+from app.database import create_ingest_event, create_ingest_run, get_db, insert_record, insert_report, reset_database
 from main import create_app
 
 
 def create_test_client():
-    fd, db_path = tempfile.mkstemp(suffix=".db")
-    os.close(fd)
     previous_db_path = os.environ.get("DB_PATH")
     previous_db_backend = os.environ.get("DB_BACKEND")
-    os.environ["DB_PATH"] = db_path
-    os.environ["DB_BACKEND"] = "sqlite"
+    os.environ["DB_BACKEND"] = "clickhouse"
 
     app = create_app()
     app.config["TESTING"] = True
-    app.config["DB_BACKEND"] = "sqlite"
+    app.config["DB_BACKEND"] = "clickhouse"
+
+    conn = get_db(
+        app.config["DB_PATH"],
+        db_backend=app.config["DB_BACKEND"],
+    )
+    try:
+        reset_database(conn)
+    finally:
+        conn.close()
 
     client = app.test_client()
-    return client, db_path, previous_db_path, previous_db_backend
+    return client, previous_db_path, previous_db_backend
 
 
 def restore_db_env(previous_db_path, previous_db_backend):
@@ -35,14 +40,6 @@ def restore_db_env(previous_db_path, previous_db_backend):
         os.environ.pop("DB_BACKEND", None)
     else:
         os.environ["DB_BACKEND"] = previous_db_backend
-
-
-def cleanup_db_path(db_path):
-    try:
-        os.remove(db_path)
-    except FileNotFoundError:
-        pass
-
 
 def seed_domain(client, domain="example.com"):
     conn = get_db(
@@ -106,7 +103,7 @@ def seed_domain(client, domain="example.com"):
 
 
 def test_domains_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/domains")
         prefixed = client.get("/api/domains")
@@ -116,12 +113,11 @@ def test_domains_route_available_with_and_without_api_prefix():
         assert direct.get_json() == prefixed.get_json()
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_status_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/ingest/status")
         prefixed = client.get("/api/ingest/status")
@@ -131,12 +127,11 @@ def test_ingest_status_route_available_with_and_without_api_prefix():
         assert direct.get_json() == prefixed.get_json()
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/ingest/logs")
         prefixed = client.get("/api/ingest/logs")
@@ -146,12 +141,11 @@ def test_ingest_logs_route_available_with_and_without_api_prefix():
         assert direct.get_json() == prefixed.get_json()
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_domain_summary_uses_dmarc_alignment_not_both_checks():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         seed_domain(client)
 
@@ -173,12 +167,11 @@ def test_domain_summary_uses_dmarc_alignment_not_both_checks():
         assert payload["policy"]["policy_sp"] == "reject"
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_stop_ingest_returns_conflict_when_nothing_is_running():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         response = client.post("/api/ingest/stop")
 
@@ -186,12 +179,11 @@ def test_stop_ingest_returns_conflict_when_nothing_is_running():
         assert "No ingest run" in response.get_json()["error"]
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_database_reset_clears_reports_and_runs():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         seed_domain(client)
 
@@ -208,12 +200,11 @@ def test_database_reset_clears_reports_and_runs():
         assert ingest_status_response.get_json()["runs"] == []
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_stop_ingest_reconciles_stale_running_row():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         conn = get_db(
             client.application.config["DB_PATH"],
@@ -238,12 +229,11 @@ def test_stop_ingest_reconciles_stale_running_row():
         assert runs[0]["status"] == "cancelled"
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_status_reconciles_stale_running_row():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         conn = get_db(
             client.application.config["DB_PATH"],
@@ -266,12 +256,11 @@ def test_ingest_status_reconciles_stale_running_row():
         assert "stale run marked as cancelled" in (payload["runs"][0]["error_message"] or "")
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_reconciles_stale_running_row():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         conn = get_db(
             client.application.config["DB_PATH"],
@@ -298,12 +287,11 @@ def test_ingest_logs_reconciles_stale_running_row():
         assert status_response.get_json()["runs"][0]["status"] == "cancelled"
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_returns_events_for_latest_run():
-    client, db_path, previous_db_path, previous_db_backend = create_test_client()
+    client, previous_db_path, previous_db_backend = create_test_client()
     try:
         conn = get_db(
             client.application.config["DB_PATH"],
@@ -339,7 +327,6 @@ def test_ingest_logs_returns_events_for_latest_run():
         assert payload["events"][1]["stage"] == "imap"
     finally:
         client = None
-        cleanup_db_path(db_path)
         restore_db_env(previous_db_path, previous_db_backend)
 
 

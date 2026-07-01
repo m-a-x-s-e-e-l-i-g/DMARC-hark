@@ -36,7 +36,7 @@ def request_ingest_stop():
         return True
 
 
-def start_ingest_job(config, db_path, run_id, db_backend="sqlite"):
+def start_ingest_job(config, db_path, run_id, db_backend="clickhouse"):
     with _INGEST_LOCK:
         global _INGEST_THREAD, _INGEST_CANCEL_EVENT
 
@@ -223,7 +223,7 @@ def _process_attachment(filename, payload):
     return None
 
 
-def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="sqlite"):
+def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="clickhouse"):
     host = config["IMAP_HOST"]
     port = int(config.get("IMAP_PORT", 993))
     user = config["IMAP_USER"]

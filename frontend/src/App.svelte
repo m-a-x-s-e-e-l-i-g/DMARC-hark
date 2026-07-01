@@ -24,6 +24,7 @@
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
   const MAX_CONSOLE_LINES = 500
+  const LIVE_REFRESH_INTERVAL_MS = 15000
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -50,6 +51,7 @@
   let preferredDomain = ''
   let lastLoadedDomain = ''
   let liveRefreshBusy = false
+  let lastLiveRefreshAt = 0
   let keydownListener = null
 
   onMount(async () => {
@@ -84,8 +86,9 @@
       preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
     }
 
-    await Promise.all([loadDomains(), loadIngestState()])
+    await Promise.all([loadDomains(), loadIngestState({ refreshData: false })])
     if (selectedDomain) {
+      lastLoadedDomain = selectedDomain
       await loadDomainData(selectedDomain)
     }
 
@@ -288,8 +291,13 @@
     }
   }
 
-  async function refreshVisibleData() {
+  async function refreshVisibleData({ force = false } = {}) {
     if (liveRefreshBusy) {
+      return
+    }
+
+    const now = Date.now()
+    if (!force && now - lastLiveRefreshAt < LIVE_REFRESH_INTERVAL_MS) {
       return
     }
 
@@ -300,6 +308,8 @@
       if (selectedDomain && domains.includes(selectedDomain)) {
         await loadDomainData(selectedDomain, { background: true })
       }
+
+      lastLiveRefreshAt = Date.now()
     } finally {
       liveRefreshBusy = false
     }
@@ -323,7 +333,7 @@
     loadDomainData(selectedDomain)
   })
 
-  async function loadIngestState() {
+  async function loadIngestState({ refreshData = true } = {}) {
     try {
       const data = await getIngestStatus()
       const backendRunning = Boolean(data.running)
@@ -341,7 +351,9 @@
         setIngestStatus('Mailbox sync is running. New results will appear automatically.', null)
       }
 
-      await refreshVisibleData()
+      if (refreshData && backendRunning) {
+        await refreshVisibleData()
+      }
 
       if (wasRunning && !backendRunning) {
         stopRequested = false
@@ -431,7 +443,7 @@
       ingestRunning = false
       setIngestStatus(`Ingest failed: ${e.message}`)
     } finally {
-      await loadIngestState()
+      await loadIngestState({ refreshData: true })
     }
   }
 
@@ -447,7 +459,7 @@
       setIngestStatus(`Unable to stop mailbox sync: ${e.message}`)
     } finally {
       stopBusy = false
-      await loadIngestState()
+      await loadIngestState({ refreshData: true })
     }
   }
 
@@ -475,7 +487,7 @@
       lastCompletedIngest = null
       updateConsoleRunId(null)
       await loadDomains()
-      await loadIngestState()
+      await loadIngestState({ refreshData: false })
       setIngestStatus(res.message ?? 'Database emptied.')
     } catch (e) {
       setIngestStatus(`Unable to empty the database: ${e.message}`)

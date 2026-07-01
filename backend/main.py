@@ -10,7 +10,11 @@ from app.database import init_db
 def create_app():
     app = Flask(__name__)
 
-    db_backend = os.environ.get("DB_BACKEND", "sqlite")
+    configured_backend = os.environ.get("DB_BACKEND", "").strip().lower()
+    if configured_backend and configured_backend != "clickhouse":
+        raise RuntimeError("DB_BACKEND no longer supports runtime switching; use ClickHouse.")
+
+    db_backend = "clickhouse"
     db_path = os.environ.get("DB_PATH", "dmarc.db")
     app.config["DB_BACKEND"] = db_backend
     app.config["DB_PATH"] = db_path

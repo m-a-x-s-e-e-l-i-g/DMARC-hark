@@ -1,6 +1,8 @@
 import os
 import ipaddress
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
@@ -30,6 +32,19 @@ from app.ingest import is_ingest_running, request_ingest_stop, start_ingest_job
 api = Blueprint("api", __name__)
 
 
+def _geo_lookup_workers():
+    raw = os.environ.get("IP_GEOLOOKUP_WORKERS", "2")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 2
+
+
+_GEO_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=_geo_lookup_workers())
+_GEO_LOOKUP_PENDING = set()
+_GEO_LOOKUP_PENDING_LOCK = threading.Lock()
+
+
 def api_route(path, **options):
     def decorator(func):
         api.route(path, **options)(func)
@@ -41,8 +56,7 @@ def api_route(path, **options):
 
 def _db():
     db_path = current_app.config["DB_PATH"]
-    db_backend = current_app.config.get("DB_BACKEND", "sqlite")
-    return get_db(db_path, db_backend=db_backend)
+    return get_db(db_path, db_backend="clickhouse")
 
 
 def _reconcile_stale_running_run(conn, live_worker=None):
@@ -104,12 +118,54 @@ def _should_geo_lookup():
     return os.environ.get("ENABLE_IP_GEOLOOKUP", "1").lower() not in {"0", "false", "no"}
 
 
+def _should_geo_lookup_live():
+    return os.environ.get("ENABLE_IP_GEOLOOKUP_LIVE", "0").lower() in {"1", "true", "yes", "on"}
+
+
 def _get_cached_geo(conn, source_ip):
     return get_ip_geo_cache(conn, source_ip)
 
 
 def _save_cached_geo(conn, source_ip, geo):
     upsert_ip_geo_cache(conn, source_ip, geo)
+
+
+def _set_unknown_geo(row, provider="none"):
+    row["country_code"] = None
+    row["country_name"] = "Unknown"
+    row["latitude"] = None
+    row["longitude"] = None
+    row["geo_provider"] = provider
+
+
+def _schedule_geo_lookup(source_ip, db_path, db_backend):
+    if not source_ip or not db_path:
+        return
+
+    with _GEO_LOOKUP_PENDING_LOCK:
+        if source_ip in _GEO_LOOKUP_PENDING:
+            return
+        _GEO_LOOKUP_PENDING.add(source_ip)
+
+    def run_lookup():
+        worker_conn = None
+        try:
+            worker_conn = get_db(db_path, db_backend=db_backend)
+            cached = _get_cached_geo(worker_conn, source_ip)
+            if cached:
+                return
+            geo = _lookup_ip_geolocation(source_ip)
+            _save_cached_geo(worker_conn, source_ip, geo)
+        except Exception:
+            # Geolocation is optional and should not impact request paths.
+            pass
+        finally:
+            if worker_conn is not None:
+                worker_conn.close()
+            with _GEO_LOOKUP_PENDING_LOCK:
+                _GEO_LOOKUP_PENDING.discard(source_ip)
+
+    _GEO_LOOKUP_EXECUTOR.submit(run_lookup)
 
 
 def _lookup_ip_geolocation(source_ip):
@@ -124,10 +180,10 @@ def _lookup_ip_geolocation(source_ip):
 
     try:
         candidate = ipaddress.ip_address(source_ip)
-        if candidate.is_private or candidate.is_loopback or candidate.is_link_local or candidate.is_multicast:
+        if not candidate.is_global:
             return {
                 "country_code": "LAN",
-                "country_name": "Private network",
+                "country_name": "Private or reserved network",
                 "latitude": None,
                 "longitude": None,
                 "provider": "local",
@@ -174,6 +230,13 @@ def _enrich_source_with_geo(conn, row):
         row["latitude"] = cached.get("latitude")
         row["longitude"] = cached.get("longitude")
         row["geo_provider"] = cached.get("provider")
+        return
+
+    db_path = current_app.config.get("DB_PATH")
+
+    if not _should_geo_lookup_live():
+        _set_unknown_geo(row, provider="queued")
+        _schedule_geo_lookup(source_ip, db_path, "clickhouse")
         return
 
     geo = _lookup_ip_geolocation(source_ip)
@@ -259,11 +322,7 @@ def domain_sources(domain):
             if include_geo:
                 _enrich_source_with_geo(conn, row)
             else:
-                row["country_code"] = None
-                row["country_name"] = "Unknown"
-                row["latitude"] = None
-                row["longitude"] = None
-                row["geo_provider"] = "disabled"
+                _set_unknown_geo(row, provider="disabled")
 
         return jsonify(rows)
     finally:
@@ -303,7 +362,6 @@ def ingest():
         "IMAP_FOLDER": os.environ.get("IMAP_FOLDER", "INBOX"),
     }
     db_path = current_app.config["DB_PATH"]
-    db_backend = current_app.config.get("DB_BACKEND", "sqlite")
     conn = _db()
 
     try:
@@ -325,7 +383,7 @@ def ingest():
             "message": f"Queued mailbox sync run #{run_id} for folder '{config['IMAP_FOLDER']}'.",
         })
 
-        if not start_ingest_job(config, db_path, run_id, db_backend=db_backend):
+        if not start_ingest_job(config, db_path, run_id, db_backend="clickhouse"):
             create_ingest_event(conn, {
                 "run_id": run_id,
                 "level": "error",

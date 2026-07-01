@@ -1,26 +1,24 @@
 import os
 
 from app import database_clickhouse
-from app import database_sqlite
 
 
 def _normalize_backend_name(db_backend=None):
-    selected = (db_backend or os.environ.get("DB_BACKEND", "sqlite")).strip().lower()
-    if selected not in {"sqlite", "clickhouse"}:
-        return "sqlite"
-    return selected
+    selected = (db_backend or os.environ.get("DB_BACKEND", "clickhouse")).strip().lower()
+    if selected and selected != "clickhouse":
+        raise ValueError("Only ClickHouse is supported as the runtime database backend.")
+    return "clickhouse"
 
 
 def _module_for_backend(db_backend=None):
-    if _normalize_backend_name(db_backend) == "clickhouse":
-        return database_clickhouse
-    return database_sqlite
+    _normalize_backend_name(db_backend)
+    return database_clickhouse
 
 
 def _module_for_connection(conn):
     if database_clickhouse.is_connection(conn):
         return database_clickhouse
-    return database_sqlite
+    raise TypeError("Unsupported database connection type. Expected ClickHouse connection.")
 
 
 def init_db(db_path, db_backend=None):

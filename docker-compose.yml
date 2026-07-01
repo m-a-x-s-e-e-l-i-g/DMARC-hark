@@ -2,9 +2,10 @@ services:
   backend:
     build:
       context: ./backend
+    depends_on:
+      - clickhouse
     environment:
       PORT: 5000
-      DB_BACKEND: ${DB_BACKEND:-sqlite}
       DB_PATH: /data/dmarc.db
       CLICKHOUSE_HOST: ${CLICKHOUSE_HOST:-clickhouse}
       CLICKHOUSE_PORT: ${CLICKHOUSE_PORT:-8123}
@@ -20,8 +21,10 @@ services:
       KNOWN_MAIL_SOURCE_IPS: ${KNOWN_MAIL_SOURCE_IPS:-}
       MAILCAMPAIGNS_SOURCE_IPS: ${MAILCAMPAIGNS_SOURCE_IPS:-}
       ENABLE_IP_GEOLOOKUP: ${ENABLE_IP_GEOLOOKUP:-1}
+      ENABLE_IP_GEOLOOKUP_LIVE: ${ENABLE_IP_GEOLOOKUP_LIVE:-0}
+      IP_GEOLOOKUP_WORKERS: ${IP_GEOLOOKUP_WORKERS:-2}
     volumes:
-      - dmarc-sqlite:/data
+      - legacy-data:/data
     ports:
       - "${BACKEND_PORT:-5000}:5000"
     restart: unless-stopped
@@ -37,8 +40,6 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:24.8
-    profiles:
-      - clickhouse
     environment:
       CLICKHOUSE_DB: dmarc
       CLICKHOUSE_USER: dmarc
@@ -52,5 +53,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  dmarc-sqlite:
+  legacy-data:
   clickhouse-data:
