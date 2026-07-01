@@ -12,14 +12,17 @@ from app.database import (
     get_db,
     get_all_domains,
     get_domain_failures,
+    get_ip_geo_cache,
     get_ingest_events,
     get_ingest_runs,
     get_domain_sources,
     get_domain_summary,
     get_failure_trend,
     get_latest_ingest_run,
+    get_latest_report_metadata,
     get_running_ingest_run,
     reset_database,
+    upsert_ip_geo_cache,
     update_ingest_run,
 )
 from app.ingest import is_ingest_running, request_ingest_stop, start_ingest_job
@@ -38,7 +41,8 @@ def api_route(path, **options):
 
 def _db():
     db_path = current_app.config["DB_PATH"]
-    return get_db(db_path)
+    db_backend = current_app.config.get("DB_BACKEND", "sqlite")
+    return get_db(db_path, db_backend=db_backend)
 
 
 def _reconcile_stale_running_run(conn, live_worker=None):
@@ -101,46 +105,11 @@ def _should_geo_lookup():
 
 
 def _get_cached_geo(conn, source_ip):
-    if not source_ip:
-        return None
-
-    row = conn.execute(
-        """
-        SELECT country_code, country_name, latitude, longitude, provider
-        FROM ip_geo_cache
-        WHERE ip_address = ?
-        """,
-        (source_ip,),
-    ).fetchone()
-    return dict(row) if row else None
+    return get_ip_geo_cache(conn, source_ip)
 
 
 def _save_cached_geo(conn, source_ip, geo):
-    if not source_ip or geo is None:
-        return
-
-    conn.execute(
-        """
-        INSERT INTO ip_geo_cache (ip_address, country_code, country_name, latitude, longitude, provider, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(ip_address) DO UPDATE SET
-            country_code = excluded.country_code,
-            country_name = excluded.country_name,
-            latitude = excluded.latitude,
-            longitude = excluded.longitude,
-            provider = excluded.provider,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            source_ip,
-            geo.get("country_code"),
-            geo.get("country_name"),
-            geo.get("latitude"),
-            geo.get("longitude"),
-            geo.get("provider"),
-        ),
-    )
-    conn.commit()
+    upsert_ip_geo_cache(conn, source_ip, geo)
 
 
 def _lookup_ip_geolocation(source_ip):
@@ -245,16 +214,7 @@ def domain_summary(domain):
         none_count = data["none_count"] or 0
         protected_count = reject_count + quarantine_count
 
-        latest_report = conn.execute(
-            """
-            SELECT org_name, email, report_id, date_begin, date_end
-            FROM reports
-            WHERE policy_domain = ?
-            ORDER BY date_end DESC, id DESC
-            LIMIT 1
-            """,
-            (domain,),
-        ).fetchone()
+        latest_report = get_latest_report_metadata(conn, domain)
 
         return jsonify({
             "domain": domain,
@@ -279,7 +239,7 @@ def domain_summary(domain):
             "failing_source_count": data.get("failing_source_count") or 0,
             "policy": data.get("policy") or {},
             "report_count": data["report_count"] or 0,
-            "latest_report": dict(latest_report) if latest_report else None,
+            "latest_report": latest_report,
         })
     finally:
         conn.close()
@@ -343,6 +303,7 @@ def ingest():
         "IMAP_FOLDER": os.environ.get("IMAP_FOLDER", "INBOX"),
     }
     db_path = current_app.config["DB_PATH"]
+    db_backend = current_app.config.get("DB_BACKEND", "sqlite")
     conn = _db()
 
     try:
@@ -364,7 +325,7 @@ def ingest():
             "message": f"Queued mailbox sync run #{run_id} for folder '{config['IMAP_FOLDER']}'.",
         })
 
-        if not start_ingest_job(config, db_path, run_id):
+        if not start_ingest_job(config, db_path, run_id, db_backend=db_backend):
             create_ingest_event(conn, {
                 "run_id": run_id,
                 "level": "error",

@@ -36,7 +36,7 @@ def request_ingest_stop():
         return True
 
 
-def start_ingest_job(config, db_path, run_id):
+def start_ingest_job(config, db_path, run_id, db_backend="sqlite"):
     with _INGEST_LOCK:
         global _INGEST_THREAD, _INGEST_CANCEL_EVENT
 
@@ -46,7 +46,7 @@ def start_ingest_job(config, db_path, run_id):
         _INGEST_CANCEL_EVENT = threading.Event()
         _INGEST_THREAD = threading.Thread(
             target=_run_ingest_job,
-            args=(config, db_path, run_id, _INGEST_CANCEL_EVENT),
+            args=(config, db_path, run_id, _INGEST_CANCEL_EVENT, db_backend),
             daemon=True,
             name="dmarc-ingest",
         )
@@ -145,12 +145,18 @@ def _record_ingest_event(conn, run_id, message, level="info", stage="worker"):
         pass
 
 
-def _run_ingest_job(config, db_path, run_id, cancel_event):
-    conn = get_db(db_path)
+def _run_ingest_job(config, db_path, run_id, cancel_event, db_backend):
+    conn = get_db(db_path, db_backend=db_backend)
     try:
         _record_ingest_event(conn, run_id, "Mailbox sync worker started.", stage="scheduler")
         try:
-            stats = ingest_emails(config, db_path, run_id=run_id, cancel_event=cancel_event)
+            stats = ingest_emails(
+                config,
+                db_path,
+                run_id=run_id,
+                cancel_event=cancel_event,
+                db_backend=db_backend,
+            )
             if stats.get("cancelled"):
                 run_status = "cancelled"
                 error_message = "Mailbox sync stopped by user"
@@ -217,7 +223,7 @@ def _process_attachment(filename, payload):
     return None
 
 
-def ingest_emails(config, db_path, run_id=None, cancel_event=None):
+def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="sqlite"):
     host = config["IMAP_HOST"]
     port = int(config.get("IMAP_PORT", 993))
     user = config["IMAP_USER"]
@@ -226,7 +232,7 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None):
 
     stats = {"fetched": 0, "imported": 0, "skipped": 0, "errors": 0, "cancelled": False}
 
-    conn = init_db(db_path)
+    conn = init_db(db_path, db_backend=db_backend)
     mail = None
 
     def log_event(message, level="info", stage="worker"):

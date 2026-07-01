@@ -13,20 +13,28 @@ def create_test_client():
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     previous_db_path = os.environ.get("DB_PATH")
+    previous_db_backend = os.environ.get("DB_BACKEND")
     os.environ["DB_PATH"] = db_path
+    os.environ["DB_BACKEND"] = "sqlite"
 
     app = create_app()
     app.config["TESTING"] = True
+    app.config["DB_BACKEND"] = "sqlite"
 
     client = app.test_client()
-    return client, db_path, previous_db_path
+    return client, db_path, previous_db_path, previous_db_backend
 
 
-def restore_db_path(previous_db_path):
+def restore_db_env(previous_db_path, previous_db_backend):
     if previous_db_path is None:
         os.environ.pop("DB_PATH", None)
     else:
         os.environ["DB_PATH"] = previous_db_path
+
+    if previous_db_backend is None:
+        os.environ.pop("DB_BACKEND", None)
+    else:
+        os.environ["DB_BACKEND"] = previous_db_backend
 
 
 def cleanup_db_path(db_path):
@@ -37,7 +45,10 @@ def cleanup_db_path(db_path):
 
 
 def seed_domain(client, domain="example.com"):
-    conn = get_db(client.application.config["DB_PATH"])
+    conn = get_db(
+        client.application.config["DB_PATH"],
+        db_backend=client.application.config["DB_BACKEND"],
+    )
     try:
         report_id = insert_report(conn, {
             "policy_domain": domain,
@@ -95,7 +106,7 @@ def seed_domain(client, domain="example.com"):
 
 
 def test_domains_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/domains")
         prefixed = client.get("/api/domains")
@@ -106,11 +117,11 @@ def test_domains_route_available_with_and_without_api_prefix():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_status_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/ingest/status")
         prefixed = client.get("/api/ingest/status")
@@ -121,11 +132,11 @@ def test_ingest_status_route_available_with_and_without_api_prefix():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_route_available_with_and_without_api_prefix():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         direct = client.get("/ingest/logs")
         prefixed = client.get("/api/ingest/logs")
@@ -136,11 +147,11 @@ def test_ingest_logs_route_available_with_and_without_api_prefix():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_domain_summary_uses_dmarc_alignment_not_both_checks():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         seed_domain(client)
 
@@ -163,11 +174,11 @@ def test_domain_summary_uses_dmarc_alignment_not_both_checks():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_stop_ingest_returns_conflict_when_nothing_is_running():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         response = client.post("/api/ingest/stop")
 
@@ -176,11 +187,11 @@ def test_stop_ingest_returns_conflict_when_nothing_is_running():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_database_reset_clears_reports_and_runs():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
         seed_domain(client)
 
@@ -198,13 +209,16 @@ def test_database_reset_clears_reports_and_runs():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_stop_ingest_reconciles_stale_running_row():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
-        conn = get_db(client.application.config["DB_PATH"])
+        conn = get_db(
+            client.application.config["DB_PATH"],
+            db_backend=client.application.config["DB_BACKEND"],
+        )
         try:
             create_ingest_run(conn, {
                 "status": "running",
@@ -225,13 +239,16 @@ def test_stop_ingest_reconciles_stale_running_row():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_status_reconciles_stale_running_row():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
-        conn = get_db(client.application.config["DB_PATH"])
+        conn = get_db(
+            client.application.config["DB_PATH"],
+            db_backend=client.application.config["DB_BACKEND"],
+        )
         try:
             create_ingest_run(conn, {
                 "status": "running",
@@ -250,13 +267,16 @@ def test_ingest_status_reconciles_stale_running_row():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_reconciles_stale_running_row():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
-        conn = get_db(client.application.config["DB_PATH"])
+        conn = get_db(
+            client.application.config["DB_PATH"],
+            db_backend=client.application.config["DB_BACKEND"],
+        )
         try:
             run_id = create_ingest_run(conn, {
                 "status": "running",
@@ -279,13 +299,16 @@ def test_ingest_logs_reconciles_stale_running_row():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 def test_ingest_logs_returns_events_for_latest_run():
-    client, db_path, previous_db_path = create_test_client()
+    client, db_path, previous_db_path, previous_db_backend = create_test_client()
     try:
-        conn = get_db(client.application.config["DB_PATH"])
+        conn = get_db(
+            client.application.config["DB_PATH"],
+            db_backend=client.application.config["DB_BACKEND"],
+        )
         try:
             run_id = create_ingest_run(conn, {
                 "status": "completed",
@@ -317,7 +340,7 @@ def test_ingest_logs_returns_events_for_latest_run():
     finally:
         client = None
         cleanup_db_path(db_path)
-        restore_db_path(previous_db_path)
+        restore_db_env(previous_db_path, previous_db_backend)
 
 
 if __name__ == "__main__":

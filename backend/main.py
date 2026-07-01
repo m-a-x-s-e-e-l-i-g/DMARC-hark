@@ -1,24 +1,23 @@
 import os
 
-from dotenv import load_dotenv
 from flask import Flask
 from flask_cors import CORS
 
 from app.api import api
 from app.database import init_db
 
-load_dotenv()
-
 
 def create_app():
     app = Flask(__name__)
 
+    db_backend = os.environ.get("DB_BACKEND", "sqlite")
     db_path = os.environ.get("DB_PATH", "dmarc.db")
+    app.config["DB_BACKEND"] = db_backend
     app.config["DB_PATH"] = db_path
 
     CORS(app)
 
-    conn = init_db(db_path)
+    conn = init_db(db_path, db_backend=db_backend)
     conn.close()
 
     app.register_blueprint(api)
