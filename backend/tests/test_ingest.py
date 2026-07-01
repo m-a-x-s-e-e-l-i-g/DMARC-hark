@@ -5,6 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.ingest import _parse_mailbox_message_count, _search_unseen_message_ids
+from app.ingest import _ingest_parse_worker_count
 
 
 class FakeMail:
@@ -87,12 +88,34 @@ def test_search_unseen_falls_back_to_single_query_when_mailbox_size_unknown():
     assert any("Falling back to single UNSEEN search" in entry[0] for entry in logs)
 
 
+def test_ingest_parse_worker_count_defaults_and_bounds():
+    previous = os.environ.get("INGEST_PARSE_WORKERS")
+    try:
+        os.environ["INGEST_PARSE_WORKERS"] = "not-a-number"
+        assert _ingest_parse_worker_count() == 4
+
+        os.environ["INGEST_PARSE_WORKERS"] = "0"
+        assert _ingest_parse_worker_count() == 1
+
+        os.environ["INGEST_PARSE_WORKERS"] = "32"
+        assert _ingest_parse_worker_count() == 16
+
+        os.environ["INGEST_PARSE_WORKERS"] = "6"
+        assert _ingest_parse_worker_count() == 6
+    finally:
+        if previous is None:
+            os.environ.pop("INGEST_PARSE_WORKERS", None)
+        else:
+            os.environ["INGEST_PARSE_WORKERS"] = previous
+
+
 if __name__ == "__main__":
     tests = [
         test_parse_mailbox_message_count_from_select_response,
         test_search_unseen_uses_single_query_for_small_mailbox,
         test_search_unseen_uses_batched_queries_for_large_mailbox,
         test_search_unseen_falls_back_to_single_query_when_mailbox_size_unknown,
+        test_ingest_parse_worker_count_defaults_and_bounds,
     ]
 
     passed = 0

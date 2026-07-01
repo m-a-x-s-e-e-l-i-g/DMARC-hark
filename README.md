@@ -61,12 +61,8 @@ DMARC-hark/
 
 ## Quick start
 
-### 1 – Docker Compose (backend + frontend)
-
 ```bash
-# Edit docker.env values as needed (if missing, copy docker.env.example -> docker.env)
-
-# Start frontend, backend, and clickhouse
+# If missing, copy docker.env.example -> docker.env once
 docker compose --env-file docker.env up --build
 ```
 
@@ -78,22 +74,6 @@ For fast dashboard refreshes, geolocation is non-blocking by default (`ENABLE_IP
 
 This starts ClickHouse on `8123` (HTTP) and `9000` (native) by default.
 If needed, set `CLICKHOUSE_HTTP_PORT` and `CLICKHOUSE_NATIVE_PORT` in `docker.env`.
-
-### 2 – One-shot migration: SQLite -> ClickHouse
-
-When moving existing historical data from SQLite into ClickHouse:
-
-Docker equivalent:
-
-```bash
-docker compose --env-file docker.env up -d clickhouse backend
-docker compose exec backend python scripts/migrate_sqlite_to_clickhouse.py \
-    --sqlite-path /data/dmarc.db \
-    --truncate-target
-```
-
-By default, the migration aborts if ClickHouse already has data.
-Use `--truncate-target` for full replacement, or `--allow-append` if you explicitly want to append.
 
 ---
 
@@ -112,6 +92,7 @@ For Docker Compose, configure these values in `docker.env` at repo root:
 | `IMAP_USER` | Mailbox username / email | – |
 | `IMAP_PASS` | Mailbox password | – |
 | `IMAP_FOLDER` | Folder to watch | `INBOX` |
+| `INGEST_PARSE_WORKERS` | Background parser worker count per ingest run (min 1, max 16) | `4` |
 | `CLICKHOUSE_HOST` | ClickHouse host | `localhost` |
 | `CLICKHOUSE_PORT` | ClickHouse HTTP port | `8123` |
 | `CLICKHOUSE_USER` | ClickHouse user | `default` |

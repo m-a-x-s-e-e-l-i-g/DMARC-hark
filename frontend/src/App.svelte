@@ -1,6 +1,5 @@
 <script>
   import { onDestroy, onMount, tick } from 'svelte'
-  import Svelecte from 'svelecte'
   import {
     getDomains,
     getOverview,
@@ -15,21 +14,24 @@
     getIngestLogs,
     getIngestStreamUrl
   } from './lib/api.js'
-  import InsightsPanel from './lib/InsightsPanel.svelte'
-  import SummaryCards from './lib/SummaryCards.svelte'
-  import Charts from './lib/Charts.svelte'
-  import SourcesTable from './lib/SourcesTable.svelte'
-  import FailuresTable from './lib/FailuresTable.svelte'
-  import IngestHistory from './lib/IngestHistory.svelte'
-  import ReportExplainer from './lib/ReportExplainer.svelte'
-  import GeoPanel from './lib/GeoPanel.svelte'
-  import GlobalOverview from './lib/GlobalOverview.svelte'
+  import FleetOverviewWorkspace from './lib/workspaces/FleetOverviewWorkspace.svelte'
+  import DomainInvestigationWorkspace from './lib/workspaces/DomainInvestigationWorkspace.svelte'
+  import IngestionOperationsWorkspace from './lib/workspaces/IngestionOperationsWorkspace.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
   const MAX_CONSOLE_LINES = 500
   const LIVE_REFRESH_INTERVAL_MS = 15000
   const STREAM_RECONNECT_DELAY_MS = 2000
   const STREAM_REFRESH_THROTTLE_MS = 1200
+  const WORKSPACE_QUERY_KEY = 'workspace'
+  const DOMAIN_QUERY_KEY = 'domain'
+  const WORKSPACES = [
+    { id: 'overview', label: 'Fleet overview', short: 'All monitored domains' },
+    { id: 'domain', label: 'Domain investigation', short: 'Single-domain details' },
+    { id: 'ingest', label: 'Ingestion operations', short: 'Sync controls and runs' }
+  ]
+  const DEFAULT_WORKSPACE = 'overview'
+  const WORKSPACE_IDS = new Set(WORKSPACES.map((workspace) => workspace.id))
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -38,6 +40,7 @@
   let sources = $state([])
   let failures = $state([])
   let trend = $state([])
+  let activeWorkspace = $state(DEFAULT_WORKSPACE)
   let loading = $state(false)
   let error = $state(null)
   let ingestStatus = $state(null)
@@ -64,6 +67,64 @@
   let lastLiveRefreshAt = 0
   let lastStreamRefreshAt = 0
   let keydownListener = null
+  let popstateListener = null
+  let urlSyncReady = false
+
+  function normalizeWorkspace(workspaceId) {
+    return WORKSPACE_IDS.has(workspaceId) ? workspaceId : DEFAULT_WORKSPACE
+  }
+
+  function readWorkspaceStateFromUrl() {
+    if (typeof window === 'undefined') {
+      return { workspace: DEFAULT_WORKSPACE, domain: '' }
+    }
+
+    const params = new URLSearchParams(window.location.search)
+    return {
+      workspace: normalizeWorkspace(params.get(WORKSPACE_QUERY_KEY) ?? DEFAULT_WORKSPACE),
+      domain: (params.get(DOMAIN_QUERY_KEY) ?? '').trim()
+    }
+  }
+
+  function applyWorkspaceStateFromUrl() {
+    const { workspace, domain } = readWorkspaceStateFromUrl()
+    activeWorkspace = workspace
+
+    if (!domain) {
+      return
+    }
+
+    preferredDomain = domain
+    if (domains.includes(domain)) {
+      setSelectedDomain(domain)
+      return
+    }
+
+    selectedDomain = domain
+  }
+
+  function syncUrlState(workspace, domain) {
+    if (typeof window === 'undefined' || !urlSyncReady) {
+      return
+    }
+
+    const params = new URLSearchParams(window.location.search)
+    params.set(WORKSPACE_QUERY_KEY, normalizeWorkspace(workspace))
+
+    if (domain) {
+      params.set(DOMAIN_QUERY_KEY, domain)
+    } else {
+      params.delete(DOMAIN_QUERY_KEY)
+    }
+
+    const nextQuery = params.toString()
+    const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
+
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState({}, '', nextUrl)
+    }
+  }
 
   onMount(async () => {
     if (typeof window !== 'undefined') {
@@ -94,7 +155,18 @@
       }
 
       window.addEventListener('keydown', keydownListener)
+
       preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
+      const initialUrlState = readWorkspaceStateFromUrl()
+      activeWorkspace = initialUrlState.workspace
+      if (initialUrlState.domain) {
+        preferredDomain = initialUrlState.domain
+      }
+
+      popstateListener = () => {
+        applyWorkspaceStateFromUrl()
+      }
+      window.addEventListener('popstate', popstateListener)
     }
 
     await Promise.all([loadDomains(), loadOverview(), loadIngestState({ refreshData: false })])
@@ -105,6 +177,8 @@
 
     connectIngestStream()
     refreshIngestPolling()
+    urlSyncReady = true
+    syncUrlState(activeWorkspace, selectedDomain)
   })
 
   onDestroy(() => {
@@ -124,6 +198,10 @@
 
     if (keydownListener && typeof window !== 'undefined') {
       window.removeEventListener('keydown', keydownListener)
+    }
+
+    if (popstateListener && typeof window !== 'undefined') {
+      window.removeEventListener('popstate', popstateListener)
     }
   })
 
@@ -591,6 +669,12 @@
     loadDomainData(selectedDomain)
   })
 
+  $effect(() => {
+    const workspace = activeWorkspace
+    const domain = selectedDomain
+    syncUrlState(workspace, domain)
+  })
+
   async function loadIngestState({ refreshData = true } = {}) {
     try {
       const data = await getIngestStatus()
@@ -768,71 +852,58 @@
       resetBusy = false
     }
   }
+
+  function openWorkspace(workspaceId) {
+    activeWorkspace = normalizeWorkspace(workspaceId)
+  }
+
+  function openDomainWorkspace(domain) {
+    if (domain) {
+      setSelectedDomain(domain)
+    }
+
+    activeWorkspace = 'domain'
+  }
 </script>
 
 <div class="app">
   <header>
     <div class="brand">
       <span class="logo">🛡️</span>
-      <span class="name">DMARC-hark</span>
-    </div>
-    <div class="controls">
-      {#if domains.length > 0}
-        <div class="domain-picker">
-          <Svelecte
-            options={domains}
-            bind:value={selectedDomain}
-            class="domain-select"
-            placeholder="Search domain"
-            searchable={true}
-            clearable={false}
-          />
-        </div>
-      {/if}
-      <div class="action-group">
-        <button
-          onclick={() => toggleIngestConsole()}
-          class="action-btn console-btn"
-          aria-pressed={ingestConsoleOpen}
-        >
-          {ingestConsoleOpen ? 'Hide console' : 'Show console'}
-        </button>
-        <button
-          onclick={handleIngest}
-          class="action-btn primary-btn"
-          disabled={ingestRunning}
-          aria-busy={ingestRunning && !stopRequested}
-        >
-          {#if ingestRunning && !stopRequested}
-            <span class="button-spinner" aria-hidden="true"></span>
-          {/if}
-          {formatSyncButtonLabel()}
-        </button>
-        <button
-          onclick={handleStopIngest}
-          class="action-btn secondary-btn"
-          disabled={!ingestRunning || stopBusy}
-          aria-busy={stopBusy}
-        >
-          {#if stopBusy}
-            <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
-          {/if}
-          {stopRequested ? 'Stopping…' : 'Stop sync'}
-        </button>
-        <button
-          onclick={handleResetDatabase}
-          class="action-btn danger-btn"
-          disabled={ingestRunning || resetBusy}
-          aria-busy={resetBusy}
-        >
-          {#if resetBusy}
-            <span class="button-spinner subtle-spinner" aria-hidden="true"></span>
-          {/if}
-          Empty database
-        </button>
+      <div class="brand-copy">
+        <span class="name">DMARC-hark</span>
+        <span class="tagline">DMARC operations workspace</span>
       </div>
     </div>
+    <div class="header-status">
+      <span class:live-pill={ingestRunning} class="status-pill idle-pill">
+        {#if ingestRunning}
+          <span class="pulse" aria-hidden="true"></span>
+        {/if}
+        {ingestRunning ? 'Ingest running' : 'Ingest idle'}
+      </span>
+      <button
+        onclick={() => toggleIngestConsole()}
+        class="action-btn console-btn"
+        aria-pressed={ingestConsoleOpen}
+      >
+        {ingestConsoleOpen ? 'Hide console' : 'Show console'}
+      </button>
+    </div>
   </header>
+
+  <nav class="workspace-rail" aria-label="Workspace sections">
+    {#each WORKSPACES as workspace}
+      <button
+        class="workspace-tab"
+        class:active-tab={activeWorkspace === workspace.id}
+        onclick={() => openWorkspace(workspace.id)}
+      >
+        <strong>{workspace.label}</strong>
+        <span>{workspace.short}</span>
+      </button>
+    {/each}
+  </nav>
 
   <section class="sync-console" class:open={ingestConsoleOpen} aria-label="Mailbox sync console">
     <div class="console-toolbar">
@@ -884,33 +955,45 @@
     <div class="error-banner">{error}</div>
   {/if}
 
-  <IngestHistory
-    runs={ingestRuns}
-    lastCompletedRun={lastCompletedIngest}
-    {ingestRunning}
-  />
+  <main class="workspace-content">
+    {#if activeWorkspace === 'overview'}
+      <FleetOverviewWorkspace
+        {overview}
+        {selectedDomain}
+        onSelectDomain={(domain) => openDomainWorkspace(domain)}
+        onOpenDomainWorkspace={() => openWorkspace('domain')}
+      />
+    {/if}
 
-  <GlobalOverview
-    {overview}
-    {selectedDomain}
-    onSelectDomain={(domain) => setSelectedDomain(domain)}
-  />
+    {#if activeWorkspace === 'domain'}
+      <DomainInvestigationWorkspace
+        {domains}
+        {selectedDomain}
+        {loading}
+        {summary}
+        {sources}
+        {failures}
+        {trend}
+        onSelectDomain={(domain) => setSelectedDomain(domain)}
+        onBackToOverview={() => openWorkspace('overview')}
+      />
+    {/if}
 
-  {#if loading}
-    <div class="loading">Loading…</div>
-  {:else if selectedDomain}
-    <InsightsPanel domain={selectedDomain} {summary} {sources} {failures} {trend} />
-    <ReportExplainer {summary} {sources} {failures} />
-    <SummaryCards {summary} />
-    <Charts {summary} {trend} />
-    <GeoPanel {sources} />
-    <SourcesTable {sources} />
-    <FailuresTable {failures} />
-  {:else}
-    <div class="empty-state">
-      <p>No domains found. Run ingest or check your backend.</p>
-    </div>
-  {/if}
+    {#if activeWorkspace === 'ingest'}
+      <IngestionOperationsWorkspace
+        ingestRuns={ingestRuns}
+        lastCompletedIngest={lastCompletedIngest}
+        {ingestRunning}
+        {stopRequested}
+        {stopBusy}
+        {resetBusy}
+        syncButtonLabel={formatSyncButtonLabel()}
+        onStartIngest={handleIngest}
+        onStopIngest={handleStopIngest}
+        onResetDatabase={handleResetDatabase}
+      />
+    {/if}
+  </main>
 </div>
 
 <style>
@@ -931,6 +1014,8 @@
     max-width: 1200px;
     margin: 0 auto;
     padding-bottom: 2rem;
+    display: grid;
+    gap: 0.95rem;
   }
 
   header {
@@ -962,14 +1047,90 @@
     letter-spacing: -0.01em;
   }
 
-  .controls {
+  .brand-copy {
+    display: grid;
+    gap: 0.1rem;
+  }
+
+  .tagline {
+    font-size: 0.72rem;
+    color: #cbd5e1;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    font-weight: 600;
+  }
+
+  .header-status {
     display: flex;
     align-items: center;
     gap: 0.75rem;
   }
 
-  .domain-picker {
-    min-width: 220px;
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    white-space: nowrap;
+    padding: 0.45rem 0.75rem;
+    border-radius: 999px;
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+
+  .idle-pill {
+    background: #334155;
+    color: #e2e8f0;
+  }
+
+  .live-pill {
+    background: #1d4ed8;
+    color: #dbeafe;
+  }
+
+  .workspace-rail {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    padding: 0 1.5rem;
+  }
+
+  .workspace-tab {
+    border: 1px solid #d5deeb;
+    background: #ffffff;
+    color: #1e293b;
+    border-radius: 14px;
+    padding: 0.7rem 0.8rem;
+    text-align: left;
+    display: grid;
+    gap: 0.2rem;
+    cursor: pointer;
+    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.04);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+  }
+
+  .workspace-tab strong {
+    font-size: 0.88rem;
+  }
+
+  .workspace-tab span {
+    color: #64748b;
+    font-size: 0.78rem;
+  }
+
+  .workspace-tab:hover {
+    border-color: #93c5fd;
+    box-shadow: 0 10px 24px rgba(37, 99, 235, 0.12);
+    transform: translateY(-1px);
+  }
+
+  .workspace-tab.active-tab {
+    border-color: #2563eb;
+    background: #eff6ff;
+  }
+
+  .workspace-content {
+    display: grid;
+    gap: 1rem;
   }
 
   :global(.svelecte.domain-select) {
@@ -1063,13 +1224,7 @@
     opacity: 1;
   }
 
-  .action-group {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-  }
-
-  .action-btn {
+  :global(.action-btn) {
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
@@ -1082,60 +1237,60 @@
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
 
-  .primary-btn {
+  :global(.primary-btn) {
     background: #3b82f6;
     color: #fff;
   }
 
-  .primary-btn:hover {
+  :global(.primary-btn:hover) {
     background: #2563eb;
   }
 
-  .secondary-btn {
+  :global(.secondary-btn) {
     background: #e2e8f0;
     border-color: #cbd5e1;
     color: #1e293b;
   }
 
-  .secondary-btn:hover {
+  :global(.secondary-btn:hover) {
     background: #cbd5e1;
   }
 
-  .danger-btn {
+  :global(.danger-btn) {
     background: #fff1f2;
     border-color: #fecdd3;
     color: #be123c;
   }
 
-  .danger-btn:hover {
+  :global(.danger-btn:hover) {
     background: #ffe4e6;
   }
 
-  .console-btn {
+  :global(.console-btn) {
     background: #0f172a;
     border-color: #334155;
     color: #cbd5e1;
   }
 
-  .console-btn:hover {
+  :global(.console-btn:hover) {
     background: #111f36;
     border-color: #475569;
   }
 
-  .console-btn[aria-pressed='true'] {
+  :global(.console-btn[aria-pressed='true']) {
     background: #1d4ed8;
     border-color: #60a5fa;
     color: #dbeafe;
   }
 
-  .action-btn:disabled {
+  :global(.action-btn:disabled) {
     background: #94a3b8;
     border-color: #94a3b8;
     color: #e2e8f0;
     cursor: wait;
   }
 
-  .button-spinner {
+  :global(.button-spinner) {
     width: 0.9rem;
     height: 0.9rem;
     border-radius: 999px;
@@ -1144,9 +1299,17 @@
     animation: spin 0.8s linear infinite;
   }
 
-  .subtle-spinner {
+  :global(.subtle-spinner) {
     border-color: rgba(15, 23, 42, 0.18);
     border-top-color: currentColor;
+  }
+
+  .header-status .pulse {
+    width: 0.55rem;
+    height: 0.55rem;
+    border-radius: 999px;
+    background: currentColor;
+    animation: status-pulse 1.1s ease-in-out infinite;
   }
 
   .sync-console {
@@ -1301,41 +1464,30 @@
     border-bottom: 1px solid #fecaca;
   }
 
-  .loading {
-    text-align: center;
-    padding: 3rem;
-    color: #64748b;
-    font-size: 1rem;
-  }
-
-  .empty-state {
-    text-align: center;
-    padding: 4rem 1rem;
-    color: #94a3b8;
-  }
-
   @media (max-width: 720px) {
     header {
       align-items: stretch;
       gap: 0.85rem;
     }
 
-    .controls {
+    .brand {
+      justify-content: flex-start;
+    }
+
+    .header-status {
       flex-direction: column;
       align-items: stretch;
     }
 
-    .action-group {
-      width: 100%;
-      flex-direction: column;
-      align-items: stretch;
+    .workspace-rail {
+      padding-inline: 1rem;
     }
 
-    .domain-picker {
-      width: 100%;
+    .workspace-rail {
+      grid-template-columns: 1fr;
     }
 
-    .action-btn {
+    :global(.action-btn) {
       justify-content: center;
     }
 
@@ -1372,6 +1524,19 @@
   @keyframes spin {
     to {
       transform: rotate(360deg);
+    }
+  }
+
+  @keyframes status-pulse {
+    0%,
+    100% {
+      transform: scale(0.9);
+      opacity: 0.75;
+    }
+
+    50% {
+      transform: scale(1.15);
+      opacity: 1;
     }
   }
 </style>

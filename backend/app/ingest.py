@@ -5,6 +5,7 @@ import io
 import os
 import threading
 import zipfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from app.database import (
     create_ingest_event,
@@ -223,6 +224,93 @@ def _process_attachment(filename, payload):
     return None
 
 
+def _ingest_parse_worker_count():
+    raw = os.environ.get("INGEST_PARSE_WORKERS", "4")
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError):
+        return 4
+    return max(1, min(workers, 16))
+
+
+def _extract_reports_from_message(raw_email, message_uid, cancel_event=None):
+    parsed_reports = []
+    saw_attachment = False
+    cancelled = False
+    errors = 0
+    events = []
+
+    try:
+        msg = email.message_from_bytes(raw_email)
+    except Exception as exc:
+        return {
+            "parsed_reports": [],
+            "cancelled": False,
+            "errors": 1,
+            "events": [{
+                "message": f"Unable to parse message UID {message_uid}: {exc}",
+                "level": "error",
+                "stage": "parse",
+            }],
+        }
+
+    for part in msg.walk():
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            events.append({
+                "message": "Stop requested while reading attachments.",
+                "level": "warning",
+                "stage": "worker",
+            })
+            break
+
+        content_disposition = part.get("Content-Disposition", "")
+        filename = part.get_filename()
+
+        if not filename and "attachment" not in content_disposition:
+            continue
+
+        saw_attachment = True
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+
+        try:
+            result = _process_attachment(filename, payload)
+        except Exception as exc:
+            errors += 1
+            events.append({
+                "message": f"Attachment parse failed for '{filename or 'unnamed'}' in UID {message_uid}: {exc}",
+                "level": "error",
+                "stage": "parse",
+            })
+            continue
+
+        if result is None:
+            continue
+
+        events.append({
+            "message": f"Attachment '{filename or 'unnamed'}' produced {len(result)} DMARC report(s).",
+            "level": "info",
+            "stage": "parse",
+        })
+        parsed_reports.extend(result)
+
+    if saw_attachment and not parsed_reports and not cancelled:
+        events.append({
+            "message": f"No DMARC reports found in message UID {message_uid} attachments.",
+            "level": "info",
+            "stage": "parse",
+        })
+
+    return {
+        "parsed_reports": parsed_reports,
+        "cancelled": cancelled,
+        "errors": errors,
+        "events": events,
+    }
+
+
 def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="clickhouse"):
     host = config["IMAP_HOST"]
     port = int(config.get("IMAP_PORT", 993))
@@ -266,83 +354,56 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
         if not message_ids:
             log_event("No new mailbox messages to process.", stage="summary")
 
-        for index, msg_id in enumerate(message_ids, start=1):
-            message_uid = _safe_message_uid(msg_id)
+        parse_workers = min(_ingest_parse_worker_count(), max(1, stats["fetched"]))
+        log_event(
+            f"Processing attachments with {parse_workers} background parser worker(s).",
+            stage="scheduler",
+        )
 
-            if cancel_event is not None and cancel_event.is_set():
-                stats["cancelled"] = True
-                log_event("Stop requested. Exiting mailbox loop.", level="warning", stage="worker")
-                break
+        completed_messages = 0
 
-            try:
-                log_event(
-                    f"Fetching message {index}/{stats['fetched']} (UID {message_uid}).",
-                    stage="fetch",
-                )
-                status, msg_data = mail.fetch(msg_id, "(RFC822)")
-                if status != "OK":
+        def drain_parse_jobs(parse_jobs, wait_for_all=False):
+            nonlocal completed_messages
+
+            if not parse_jobs:
+                return
+
+            futures = set(parse_jobs.keys())
+            if wait_for_all:
+                done, _ = wait(futures)
+            else:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+
+            for future in done:
+                msg_id, message_uid = parse_jobs.pop(future)
+
+                try:
+                    parse_result = future.result()
+                except Exception as exc:
                     stats["errors"] += 1
                     log_event(
-                        f"Unable to fetch message UID {message_uid}.",
+                        f"Unexpected error while parsing message UID {message_uid}: {exc}",
                         level="error",
-                        stage="fetch",
+                        stage="worker",
                     )
                     continue
 
-                raw_email = msg_data[0][1]
-                msg = email.message_from_bytes(raw_email)
-
-                parsed_reports = []
-                saw_attachment = False
-                for part in msg.walk():
-                    if cancel_event is not None and cancel_event.is_set():
-                        stats["cancelled"] = True
-                        log_event(
-                            "Stop requested while reading attachments.",
-                            level="warning",
-                            stage="worker",
-                        )
-                        break
-
-                    content_disposition = part.get("Content-Disposition", "")
-                    filename = part.get_filename()
-
-                    if not filename and "attachment" not in content_disposition:
+                stats["errors"] += parse_result.get("errors", 0)
+                for event in parse_result.get("events", []):
+                    message = event.get("message")
+                    if not message:
                         continue
-
-                    saw_attachment = True
-
-                    payload = part.get_payload(decode=True)
-                    if not payload:
-                        continue
-
-                    try:
-                        result = _process_attachment(filename, payload)
-                    except Exception as exc:
-                        stats["errors"] += 1
-                        log_event(
-                            f"Attachment parse failed for '{filename or 'unnamed'}' in UID {message_uid}: {exc}",
-                            level="error",
-                            stage="parse",
-                        )
-                        continue
-
-                    if result is None:
-                        continue
-
                     log_event(
-                        f"Attachment '{filename or 'unnamed'}' produced {len(result)} DMARC report(s).",
-                        stage="parse",
-                    )
-                    parsed_reports.extend(result)
-
-                if saw_attachment and not parsed_reports and not stats["cancelled"]:
-                    log_event(
-                        f"No DMARC reports found in message UID {message_uid} attachments.",
-                        stage="parse",
+                        message,
+                        level=event.get("level", "info"),
+                        stage=event.get("stage", "worker"),
                     )
 
-                for report_entry in parsed_reports:
+                if parse_result.get("cancelled"):
+                    stats["cancelled"] = True
+                    continue
+
+                for report_entry in parse_result.get("parsed_reports", []):
                     if cancel_event is not None and cancel_event.is_set():
                         stats["cancelled"] = True
                         log_event(
@@ -407,9 +468,8 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                     )
 
                 if stats["cancelled"]:
-                    break
+                    continue
 
-                # Mark email as SEEN
                 store_status, _ = mail.store(msg_id, "+FLAGS", "\\Seen")
                 if store_status != "OK":
                     stats["errors"] += 1
@@ -419,18 +479,61 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                         stage="fetch",
                     )
                 else:
+                    completed_messages += 1
                     log_event(
-                        f"Finished message {index}/{stats['fetched']} (UID {message_uid}).",
+                        f"Finished message {completed_messages}/{stats['fetched']} (UID {message_uid}).",
                         stage="fetch",
                     )
 
-            except Exception as exc:
-                stats["errors"] += 1
-                log_event(
-                    f"Unexpected error while processing message UID {message_uid}: {exc}",
-                    level="error",
-                    stage="worker",
-                )
+        max_in_flight = max(2, parse_workers * 2)
+        with ThreadPoolExecutor(max_workers=parse_workers, thread_name_prefix="dmarc-parse") as parser_pool:
+            parse_jobs = {}
+
+            for index, msg_id in enumerate(message_ids, start=1):
+                message_uid = _safe_message_uid(msg_id)
+
+                if cancel_event is not None and cancel_event.is_set():
+                    stats["cancelled"] = True
+                    log_event("Stop requested. Exiting mailbox loop.", level="warning", stage="worker")
+                    break
+
+                try:
+                    log_event(
+                        f"Fetching message {index}/{stats['fetched']} (UID {message_uid}).",
+                        stage="fetch",
+                    )
+                    status, msg_data = mail.fetch(msg_id, "(RFC822)")
+                    if status != "OK":
+                        stats["errors"] += 1
+                        log_event(
+                            f"Unable to fetch message UID {message_uid}.",
+                            level="error",
+                            stage="fetch",
+                        )
+                        continue
+
+                    raw_email = msg_data[0][1]
+                    future = parser_pool.submit(_extract_reports_from_message, raw_email, message_uid, cancel_event)
+                    parse_jobs[future] = (msg_id, message_uid)
+
+                    while len(parse_jobs) >= max_in_flight:
+                        drain_parse_jobs(parse_jobs, wait_for_all=False)
+                        if stats["cancelled"]:
+                            break
+
+                    if stats["cancelled"]:
+                        break
+
+                except Exception as exc:
+                    stats["errors"] += 1
+                    log_event(
+                        f"Unexpected error while processing message UID {message_uid}: {exc}",
+                        level="error",
+                        stage="worker",
+                    )
+
+            while parse_jobs:
+                drain_parse_jobs(parse_jobs, wait_for_all=True)
 
     except Exception as exc:
         stats["errors"] += 1
