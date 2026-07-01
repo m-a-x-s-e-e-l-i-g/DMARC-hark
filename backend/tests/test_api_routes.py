@@ -5,7 +5,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.database import create_ingest_run, get_db, insert_record, insert_report
+from app.database import create_ingest_event, create_ingest_run, get_db, insert_record, insert_report
 from main import create_app
 
 
@@ -124,6 +124,21 @@ def test_ingest_status_route_available_with_and_without_api_prefix():
         restore_db_path(previous_db_path)
 
 
+def test_ingest_logs_route_available_with_and_without_api_prefix():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        direct = client.get("/ingest/logs")
+        prefixed = client.get("/api/ingest/logs")
+
+        assert direct.status_code == 200
+        assert prefixed.status_code == 200
+        assert direct.get_json() == prefixed.get_json()
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
 def test_domain_summary_uses_dmarc_alignment_not_both_checks():
     client, db_path, previous_db_path = create_test_client()
     try:
@@ -213,13 +228,109 @@ def test_stop_ingest_reconciles_stale_running_row():
         restore_db_path(previous_db_path)
 
 
+def test_ingest_status_reconciles_stale_running_row():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        conn = get_db(client.application.config["DB_PATH"])
+        try:
+            create_ingest_run(conn, {
+                "status": "running",
+                "imap_folder": "INBOX",
+            })
+        finally:
+            conn.close()
+
+        response = client.get("/api/ingest/status")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["running"] is False
+        assert payload["runs"][0]["status"] == "cancelled"
+        assert "stale run marked as cancelled" in (payload["runs"][0]["error_message"] or "")
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
+def test_ingest_logs_reconciles_stale_running_row():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        conn = get_db(client.application.config["DB_PATH"])
+        try:
+            run_id = create_ingest_run(conn, {
+                "status": "running",
+                "imap_folder": "INBOX",
+            })
+        finally:
+            conn.close()
+
+        response = client.get("/api/ingest/logs")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["running"] is False
+        assert payload["run_id"] == run_id
+        assert len(payload["events"]) == 1
+        assert "stale running ingest state" in payload["events"][0]["message"]
+
+        status_response = client.get("/api/ingest/status")
+        assert status_response.get_json()["runs"][0]["status"] == "cancelled"
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
+def test_ingest_logs_returns_events_for_latest_run():
+    client, db_path, previous_db_path = create_test_client()
+    try:
+        conn = get_db(client.application.config["DB_PATH"])
+        try:
+            run_id = create_ingest_run(conn, {
+                "status": "completed",
+                "imap_folder": "INBOX",
+            })
+            create_ingest_event(conn, {
+                "run_id": run_id,
+                "level": "info",
+                "stage": "scheduler",
+                "message": "Queued mailbox sync run.",
+            })
+            create_ingest_event(conn, {
+                "run_id": run_id,
+                "level": "info",
+                "stage": "imap",
+                "message": "Connected to mailbox.",
+            })
+        finally:
+            conn.close()
+
+        response = client.get("/api/ingest/logs")
+
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["run_id"] == run_id
+        assert len(payload["events"]) == 2
+        assert payload["events"][0]["stage"] == "scheduler"
+        assert payload["events"][1]["stage"] == "imap"
+    finally:
+        client = None
+        cleanup_db_path(db_path)
+        restore_db_path(previous_db_path)
+
+
 if __name__ == "__main__":
     tests = [
         test_domains_route_available_with_and_without_api_prefix,
         test_ingest_status_route_available_with_and_without_api_prefix,
+        test_ingest_logs_route_available_with_and_without_api_prefix,
         test_domain_summary_uses_dmarc_alignment_not_both_checks,
         test_stop_ingest_returns_conflict_when_nothing_is_running,
         test_stop_ingest_reconciles_stale_running_row,
+        test_ingest_status_reconciles_stale_running_row,
+        test_ingest_logs_reconciles_stale_running_row,
+        test_ingest_logs_returns_events_for_latest_run,
         test_database_reset_clears_reports_and_runs,
     ]
 

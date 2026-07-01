@@ -12,6 +12,7 @@ Ingests DMARC aggregate reports from an email inbox and turns them into clear, a
 - **DMARC parsing** – extracts published policy, source IP, count, disposition, SPF/DKIM auth results, alignment results, envelope identifiers, and override reasons from every record
 - **SQLite storage** – flat `reports` + `records` tables, zero-config
 - **Ingest run tracking** – each mailbox sync is recorded with status, timestamps, and import stats
+- **Live sync console** – inspect per-step mailbox sync events in a Quake-style drop-down terminal in the frontend
 - **REST API** – minimal Flask API with domain summaries, source breakdowns, failure lists, trend data, and plain-language risk signals
 - **Svelte 5 dashboard** – domain selector, summary cards, charts (doughnut + time series), sources table, failures table with suspicious IP highlighting
 
@@ -104,6 +105,9 @@ Copy `backend/.env.example` to `backend/.env` and set:
 | `IMAP_PASS` | Mailbox password | – |
 | `IMAP_FOLDER` | Folder to watch | `INBOX` |
 | `DB_PATH` | Path to SQLite database file | `dmarc.db` |
+| `KNOWN_MAIL_SOURCE_IPS` | Comma-separated trusted sending IPs/CIDRs (for first-party source flagging) | – |
+| `MAILCAMPAIGNS_SOURCE_IPS` | Legacy alias for trusted sending IPs/CIDRs | – |
+| `ENABLE_IP_GEOLOOKUP` | Enable IP geolocation enrichment on source rows (`1`/`0`) | `1` |
 
 ---
 
@@ -118,6 +122,7 @@ Copy `backend/.env.example` to `backend/.env` and set:
 | `GET` | `/domain/<domain>/trend` | Daily fail/total counts for charting |
 | `POST` | `/ingest` | Trigger IMAP fetch and import |
 | `GET` | `/ingest/status` | Current ingest state plus recent ingest history |
+| `GET` | `/ingest/logs` | Timeline of ingest events for the active or requested run |
 
 ---
 
@@ -137,6 +142,7 @@ python tests/test_parser.py
 - **Line chart** – failure trend over time
 - **Sources table** – all sending IPs, highlighted orange if failures detected, ⚠️ badge for suspicious sources
 - **Failures table** – individual failure records, reject highlighted red, quarantine highlighted orange
+- **Sync console** – per-step ingest progress and errors (`Show console` button or `~` hotkey)
 
 ---
 

@@ -2,10 +2,19 @@ import email
 import gzip
 import imaplib
 import io
+import os
 import threading
 import zipfile
 
-from app.database import get_db, init_db, insert_record, insert_report, report_exists, update_ingest_run
+from app.database import (
+    create_ingest_event,
+    get_db,
+    init_db,
+    insert_record,
+    insert_report,
+    report_exists,
+    update_ingest_run,
+)
 from app.parser import parse_dmarc_xml
 
 
@@ -52,11 +61,96 @@ def _finish_ingest_job():
         _INGEST_CANCEL_EVENT = None
 
 
+def _safe_message_uid(msg_id):
+    if isinstance(msg_id, bytes):
+        return msg_id.decode("utf-8", errors="replace")
+    return str(msg_id)
+
+
+def _parse_mailbox_message_count(select_data):
+    if not select_data:
+        return None
+
+    raw_value = select_data[0]
+    if raw_value in (None, b""):
+        return 0
+
+    if isinstance(raw_value, bytes):
+        raw_value = raw_value.decode("utf-8", errors="replace")
+
+    for token in str(raw_value).strip().split():
+        if token.isdigit():
+            return int(token)
+
+    return None
+
+
+def _search_unseen_message_ids(mail, total_messages, log_event, batch_size=None):
+    if batch_size is None:
+        raw_batch_size = os.environ.get("IMAP_SEARCH_BATCH_SIZE", "5000")
+        try:
+            batch_size = max(500, int(raw_batch_size))
+        except (TypeError, ValueError):
+            batch_size = 5000
+
+    def run_search(*criteria):
+        status, data = mail.search(None, *criteria)
+        if status != "OK":
+            raise RuntimeError("Mailbox search for unseen messages failed.")
+        if not data or not data[0]:
+            return []
+        return data[0].split()
+
+    if total_messages is None:
+        log_event(
+            "Unable to determine mailbox size from IMAP SELECT response. Falling back to single UNSEEN search.",
+            level="warning",
+            stage="imap",
+        )
+        return run_search("UNSEEN")
+
+    if total_messages <= 0:
+        return []
+
+    if total_messages <= batch_size:
+        return run_search("UNSEEN")
+
+    total_batches = (total_messages + batch_size - 1) // batch_size
+    log_event(
+        (
+            f"Mailbox has {total_messages} message(s). "
+            f"Searching unseen mail in {total_batches} batch(es) of up to {batch_size}."
+        ),
+        stage="fetch",
+    )
+
+    message_ids = []
+    for start in range(1, total_messages + 1, batch_size):
+        end = min(start + batch_size - 1, total_messages)
+        message_ids.extend(run_search(f"{start}:{end}", "UNSEEN"))
+
+    return message_ids
+
+
+def _record_ingest_event(conn, run_id, message, level="info", stage="worker"):
+    try:
+        create_ingest_event(conn, {
+            "run_id": run_id,
+            "level": level,
+            "stage": stage,
+            "message": message,
+        })
+    except Exception:
+        # Logging is best-effort and should never block mailbox sync.
+        pass
+
+
 def _run_ingest_job(config, db_path, run_id, cancel_event):
     conn = get_db(db_path)
     try:
+        _record_ingest_event(conn, run_id, "Mailbox sync worker started.", stage="scheduler")
         try:
-            stats = ingest_emails(config, db_path, cancel_event=cancel_event)
+            stats = ingest_emails(config, db_path, run_id=run_id, cancel_event=cancel_event)
             if stats.get("cancelled"):
                 run_status = "cancelled"
                 error_message = "Mailbox sync stopped by user"
@@ -72,6 +166,13 @@ def _run_ingest_job(config, db_path, run_id, cancel_event):
                 "errors": stats.get("errors", 0),
                 "error_message": error_message,
             })
+            _record_ingest_event(
+                conn,
+                run_id,
+                f"Mailbox sync status updated to '{run_status}'.",
+                level="warning" if run_status in {"cancelled", "completed_with_errors"} else "info",
+                stage="scheduler",
+            )
         except Exception as exc:
             update_ingest_run(conn, run_id, {
                 "status": "failed",
@@ -81,6 +182,7 @@ def _run_ingest_job(config, db_path, run_id, cancel_event):
                 "errors": 1,
                 "error_message": str(exc),
             })
+            _record_ingest_event(conn, run_id, f"Mailbox sync crashed: {exc}", level="error", stage="summary")
     finally:
         conn.close()
         _finish_ingest_job()
@@ -115,7 +217,7 @@ def _process_attachment(filename, payload):
     return None
 
 
-def ingest_emails(config, db_path, cancel_event=None):
+def ingest_emails(config, db_path, run_id=None, cancel_event=None):
     host = config["IMAP_HOST"]
     port = int(config.get("IMAP_PORT", 993))
     user = config["IMAP_USER"]
@@ -127,36 +229,73 @@ def ingest_emails(config, db_path, cancel_event=None):
     conn = init_db(db_path)
     mail = None
 
+    def log_event(message, level="info", stage="worker"):
+        if run_id is None:
+            return
+        _record_ingest_event(conn, run_id, message, level=level, stage=stage)
+
     try:
+        log_event(f"Connecting to IMAP server {host}:{port}.", stage="imap")
         mail = imaplib.IMAP4_SSL(host, port)
         mail.login(user, password)
-        mail.select(folder)
+        log_event("Authenticated with mailbox provider.", stage="imap")
 
-        status, data = mail.search(None, "UNSEEN")
-        if status != "OK":
+        select_status, select_data = mail.select(folder)
+        if select_status != "OK":
+            stats["errors"] += 1
+            log_event(f"Unable to select mailbox folder '{folder}'.", level="error", stage="imap")
             return stats
 
-        message_ids = data[0].split()
-        stats["fetched"] = len(message_ids)
+        log_event(f"Watching folder '{folder}'.", stage="imap")
 
-        for msg_id in message_ids:
+        total_messages = _parse_mailbox_message_count(select_data)
+        message_ids = _search_unseen_message_ids(
+            mail,
+            total_messages,
+            log_event,
+        )
+        stats["fetched"] = len(message_ids)
+        log_event(f"Found {stats['fetched']} unseen message(s).", stage="fetch")
+
+        if not message_ids:
+            log_event("No new mailbox messages to process.", stage="summary")
+
+        for index, msg_id in enumerate(message_ids, start=1):
+            message_uid = _safe_message_uid(msg_id)
+
             if cancel_event is not None and cancel_event.is_set():
                 stats["cancelled"] = True
+                log_event("Stop requested. Exiting mailbox loop.", level="warning", stage="worker")
                 break
 
             try:
+                log_event(
+                    f"Fetching message {index}/{stats['fetched']} (UID {message_uid}).",
+                    stage="fetch",
+                )
                 status, msg_data = mail.fetch(msg_id, "(RFC822)")
                 if status != "OK":
                     stats["errors"] += 1
+                    log_event(
+                        f"Unable to fetch message UID {message_uid}.",
+                        level="error",
+                        stage="fetch",
+                    )
                     continue
 
                 raw_email = msg_data[0][1]
                 msg = email.message_from_bytes(raw_email)
 
                 parsed_reports = []
+                saw_attachment = False
                 for part in msg.walk():
                     if cancel_event is not None and cancel_event.is_set():
                         stats["cancelled"] = True
+                        log_event(
+                            "Stop requested while reading attachments.",
+                            level="warning",
+                            stage="worker",
+                        )
                         break
 
                     content_disposition = part.get("Content-Disposition", "")
@@ -165,33 +304,66 @@ def ingest_emails(config, db_path, cancel_event=None):
                     if not filename and "attachment" not in content_disposition:
                         continue
 
+                    saw_attachment = True
+
                     payload = part.get_payload(decode=True)
                     if not payload:
                         continue
 
-                    result = _process_attachment(filename, payload)
+                    try:
+                        result = _process_attachment(filename, payload)
+                    except Exception as exc:
+                        stats["errors"] += 1
+                        log_event(
+                            f"Attachment parse failed for '{filename or 'unnamed'}' in UID {message_uid}: {exc}",
+                            level="error",
+                            stage="parse",
+                        )
+                        continue
+
                     if result is None:
                         continue
+
+                    log_event(
+                        f"Attachment '{filename or 'unnamed'}' produced {len(result)} DMARC report(s).",
+                        stage="parse",
+                    )
                     parsed_reports.extend(result)
+
+                if saw_attachment and not parsed_reports and not stats["cancelled"]:
+                    log_event(
+                        f"No DMARC reports found in message UID {message_uid} attachments.",
+                        stage="parse",
+                    )
 
                 for report_entry in parsed_reports:
                     if cancel_event is not None and cancel_event.is_set():
                         stats["cancelled"] = True
+                        log_event(
+                            "Stop requested while importing reports.",
+                            level="warning",
+                            stage="worker",
+                        )
                         break
 
                     report_data = report_entry["parsed"]
                     meta = report_data["report_metadata"]
                     policy = report_data["policy_published"]
+                    report_id = meta["report_id"]
 
-                    if report_exists(conn, meta["report_id"]):
+                    if report_exists(conn, report_id):
                         stats["skipped"] += 1
+                        log_event(
+                            f"Skipped duplicate report '{report_id}'.",
+                            stage="dedupe",
+                        )
                         continue
 
                     report_row_id = insert_report(conn, {
                         "policy_domain": policy["domain"],
                         "org_name": meta["org_name"],
                         "email": meta["email"],
-                        "report_id": meta["report_id"],
+                        "report_id": report_id,
                         "date_begin": meta["date_begin"],
                         "date_end": meta["date_end"],
                         "policy_adkim": policy["adkim"],
@@ -223,24 +395,62 @@ def ingest_emails(config, db_path, cancel_event=None):
                         })
 
                     stats["imported"] += 1
+                    log_event(
+                        f"Imported report '{report_id}' for {policy['domain']} ({len(report_data['records'])} record(s)).",
+                        stage="import",
+                    )
 
                 if stats["cancelled"]:
                     break
 
                 # Mark email as SEEN
-                mail.store(msg_id, "+FLAGS", "\\Seen")
+                store_status, _ = mail.store(msg_id, "+FLAGS", "\\Seen")
+                if store_status != "OK":
+                    stats["errors"] += 1
+                    log_event(
+                        f"Processed message UID {message_uid}, but failed to mark it as seen.",
+                        level="warning",
+                        stage="fetch",
+                    )
+                else:
+                    log_event(
+                        f"Finished message {index}/{stats['fetched']} (UID {message_uid}).",
+                        stage="fetch",
+                    )
 
-            except Exception:
+            except Exception as exc:
                 stats["errors"] += 1
+                log_event(
+                    f"Unexpected error while processing message UID {message_uid}: {exc}",
+                    level="error",
+                    stage="worker",
+                )
 
-    except Exception:
+    except Exception as exc:
         stats["errors"] += 1
+        log_event(f"Unable to complete IMAP sync: {exc}", level="error", stage="imap")
     finally:
         if mail is not None:
             try:
                 mail.logout()
+                log_event("Disconnected from IMAP server.", stage="imap")
             except Exception:
                 pass
+
+        if stats["cancelled"]:
+            log_event("Mailbox sync stopped before all messages were processed.", level="warning", stage="summary")
+        else:
+            summary_level = "warning" if stats["errors"] else "info"
+            log_event(
+                (
+                    "Mailbox sync finished. "
+                    f"fetched={stats['fetched']}, imported={stats['imported']}, "
+                    f"skipped={stats['skipped']}, errors={stats['errors']}"
+                ),
+                level=summary_level,
+                stage="summary",
+            )
+
         conn.close()
 
     return stats

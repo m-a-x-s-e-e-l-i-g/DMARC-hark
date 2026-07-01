@@ -34,3 +34,22 @@ export const resetDatabase = () =>
 
 export const getIngestStatus = () =>
   request('/ingest/status')
+
+export const getIngestLogs = ({ runId, sinceId, limit } = {}) => {
+  const params = new URLSearchParams()
+
+  if (Number.isInteger(runId)) {
+    params.set('run_id', String(runId))
+  }
+
+  if (Number.isInteger(sinceId)) {
+    params.set('since_id', String(sinceId))
+  }
+
+  if (Number.isInteger(limit)) {
+    params.set('limit', String(limit))
+  }
+
+  const query = params.toString()
+  return request(`/ingest/logs${query ? `?${query}` : ''}`)
+}

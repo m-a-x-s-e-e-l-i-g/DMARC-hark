@@ -1,19 +1,24 @@
 import os
+import ipaddress
+import json
+from urllib.request import urlopen, Request
+from urllib.error import URLError, HTTPError
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
 
 from app.database import (
+    create_ingest_event,
     create_ingest_run,
     get_db,
     get_all_domains,
     get_domain_failures,
+    get_ingest_events,
     get_ingest_runs,
     get_domain_sources,
     get_domain_summary,
     get_failure_trend,
     get_latest_ingest_run,
     get_running_ingest_run,
-    has_running_ingest_run,
     reset_database,
     update_ingest_run,
 )
@@ -34,6 +39,181 @@ def api_route(path, **options):
 def _db():
     db_path = current_app.config["DB_PATH"]
     return get_db(db_path)
+
+
+def _reconcile_stale_running_run(conn, live_worker=None):
+    """Cancel a dangling running row when no ingest worker thread is alive."""
+    if live_worker is None:
+        live_worker = is_ingest_running()
+
+    running_run = get_running_ingest_run(conn)
+    if not running_run or live_worker:
+        return running_run
+
+    update_ingest_run(conn, running_run["id"], {
+        "status": "cancelled",
+        "fetched": running_run.get("fetched", 0),
+        "imported": running_run.get("imported", 0),
+        "skipped": running_run.get("skipped", 0),
+        "errors": running_run.get("errors", 0),
+        "error_message": "Mailbox sync worker was not running; stale run marked as cancelled",
+    })
+    create_ingest_event(conn, {
+        "run_id": running_run["id"],
+        "level": "warning",
+        "stage": "scheduler",
+        "message": "Detected stale running ingest state with no active worker. Run marked as cancelled.",
+    })
+    return None
+
+
+def _load_known_source_networks():
+    raw = os.environ.get("KNOWN_MAIL_SOURCE_IPS", "")
+    if not raw:
+        raw = os.environ.get("MAILCAMPAIGNS_SOURCE_IPS", "")
+
+    networks = []
+    for token in raw.replace(";", ",").split(","):
+        value = token.strip()
+        if not value:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _is_known_source_ip(source_ip, known_networks):
+    if not source_ip:
+        return False
+
+    try:
+        candidate = ipaddress.ip_address(source_ip)
+    except ValueError:
+        return False
+
+    return any(candidate in network for network in known_networks)
+
+
+def _should_geo_lookup():
+    return os.environ.get("ENABLE_IP_GEOLOOKUP", "1").lower() not in {"0", "false", "no"}
+
+
+def _get_cached_geo(conn, source_ip):
+    if not source_ip:
+        return None
+
+    row = conn.execute(
+        """
+        SELECT country_code, country_name, latitude, longitude, provider
+        FROM ip_geo_cache
+        WHERE ip_address = ?
+        """,
+        (source_ip,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _save_cached_geo(conn, source_ip, geo):
+    if not source_ip or geo is None:
+        return
+
+    conn.execute(
+        """
+        INSERT INTO ip_geo_cache (ip_address, country_code, country_name, latitude, longitude, provider, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(ip_address) DO UPDATE SET
+            country_code = excluded.country_code,
+            country_name = excluded.country_name,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            provider = excluded.provider,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            source_ip,
+            geo.get("country_code"),
+            geo.get("country_name"),
+            geo.get("latitude"),
+            geo.get("longitude"),
+            geo.get("provider"),
+        ),
+    )
+    conn.commit()
+
+
+def _lookup_ip_geolocation(source_ip):
+    if not source_ip:
+        return {
+            "country_code": None,
+            "country_name": "Unknown",
+            "latitude": None,
+            "longitude": None,
+            "provider": "none",
+        }
+
+    try:
+        candidate = ipaddress.ip_address(source_ip)
+        if candidate.is_private or candidate.is_loopback or candidate.is_link_local or candidate.is_multicast:
+            return {
+                "country_code": "LAN",
+                "country_name": "Private network",
+                "latitude": None,
+                "longitude": None,
+                "provider": "local",
+            }
+    except ValueError:
+        return {
+            "country_code": None,
+            "country_name": "Unknown",
+            "latitude": None,
+            "longitude": None,
+            "provider": "none",
+        }
+
+    url = f"https://ipapi.co/{source_ip}/json/"
+    request = Request(url, headers={"User-Agent": "DMARC-hark/1.0"})
+    try:
+        with urlopen(request, timeout=2.0) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+            latitude = payload.get("latitude")
+            longitude = payload.get("longitude")
+            return {
+                "country_code": payload.get("country_code") or None,
+                "country_name": payload.get("country_name") or "Unknown",
+                "latitude": float(latitude) if latitude not in (None, "") else None,
+                "longitude": float(longitude) if longitude not in (None, "") else None,
+                "provider": "ipapi.co",
+            }
+    except (URLError, HTTPError, TimeoutError, ValueError, json.JSONDecodeError):
+        return {
+            "country_code": None,
+            "country_name": "Unknown",
+            "latitude": None,
+            "longitude": None,
+            "provider": "none",
+        }
+
+
+def _enrich_source_with_geo(conn, row):
+    source_ip = row.get("source_ip")
+    cached = _get_cached_geo(conn, source_ip)
+    if cached:
+        row["country_code"] = cached.get("country_code")
+        row["country_name"] = cached.get("country_name") or "Unknown"
+        row["latitude"] = cached.get("latitude")
+        row["longitude"] = cached.get("longitude")
+        row["geo_provider"] = cached.get("provider")
+        return
+
+    geo = _lookup_ip_geolocation(source_ip)
+    row["country_code"] = geo.get("country_code")
+    row["country_name"] = geo.get("country_name") or "Unknown"
+    row["latitude"] = geo.get("latitude")
+    row["longitude"] = geo.get("longitude")
+    row["geo_provider"] = geo.get("provider")
+    _save_cached_geo(conn, source_ip, geo)
 
 
 @api_route("/domains", methods=["GET"])
@@ -65,6 +245,17 @@ def domain_summary(domain):
         none_count = data["none_count"] or 0
         protected_count = reject_count + quarantine_count
 
+        latest_report = conn.execute(
+            """
+            SELECT org_name, email, report_id, date_begin, date_end
+            FROM reports
+            WHERE policy_domain = ?
+            ORDER BY date_end DESC, id DESC
+            LIMIT 1
+            """,
+            (domain,),
+        ).fetchone()
+
         return jsonify({
             "domain": domain,
             "total_count": total,
@@ -88,6 +279,7 @@ def domain_summary(domain):
             "failing_source_count": data.get("failing_source_count") or 0,
             "policy": data.get("policy") or {},
             "report_count": data["report_count"] or 0,
+            "latest_report": dict(latest_report) if latest_report else None,
         })
     finally:
         conn.close()
@@ -97,7 +289,23 @@ def domain_summary(domain):
 def domain_sources(domain):
     conn = _db()
     try:
-        return jsonify(get_domain_sources(conn, domain))
+        known_networks = _load_known_source_networks()
+        rows = get_domain_sources(conn, domain)
+        include_geo = _should_geo_lookup()
+        for row in rows:
+            is_known = _is_known_source_ip(row.get("source_ip"), known_networks)
+            row["is_known_source"] = is_known
+            row["source_trust"] = "first_party" if is_known else "unknown"
+            if include_geo:
+                _enrich_source_with_geo(conn, row)
+            else:
+                row["country_code"] = None
+                row["country_name"] = "Unknown"
+                row["latitude"] = None
+                row["longitude"] = None
+                row["geo_provider"] = "disabled"
+
+        return jsonify(rows)
     finally:
         conn.close()
 
@@ -138,7 +346,10 @@ def ingest():
     conn = _db()
 
     try:
-        if has_running_ingest_run(conn) or is_ingest_running():
+        live_worker = is_ingest_running()
+        running_run = _reconcile_stale_running_run(conn, live_worker=live_worker)
+
+        if running_run or live_worker:
             return jsonify({"error": "An ingest run is already in progress"}), 409
 
         run_id = create_ingest_run(conn, {
@@ -146,7 +357,20 @@ def ingest():
             "imap_folder": config["IMAP_FOLDER"],
         })
 
+        create_ingest_event(conn, {
+            "run_id": run_id,
+            "level": "info",
+            "stage": "scheduler",
+            "message": f"Queued mailbox sync run #{run_id} for folder '{config['IMAP_FOLDER']}'.",
+        })
+
         if not start_ingest_job(config, db_path, run_id):
+            create_ingest_event(conn, {
+                "run_id": run_id,
+                "level": "error",
+                "stage": "scheduler",
+                "message": "Unable to start background mailbox sync worker.",
+            })
             update_ingest_run(conn, run_id, {
                 "status": "failed",
                 "fetched": 0,
@@ -156,6 +380,13 @@ def ingest():
                 "error_message": "Unable to start background mailbox sync",
             })
             return jsonify({"error": "Unable to start background mailbox sync"}), 500
+
+        create_ingest_event(conn, {
+            "run_id": run_id,
+            "level": "info",
+            "stage": "scheduler",
+            "message": "Background mailbox sync worker launched.",
+        })
 
         latest_run = get_latest_ingest_run(conn)
         return jsonify({
@@ -178,6 +409,13 @@ def ingest_stop():
             return jsonify({"error": "No ingest run is currently active"}), 409
 
         if request_ingest_stop():
+            if running_run:
+                create_ingest_event(conn, {
+                    "run_id": running_run["id"],
+                    "level": "warning",
+                    "stage": "scheduler",
+                    "message": "Stop requested by user. Worker will stop after current step.",
+                })
             return jsonify({
                 "stopping": True,
                 "message": "Mailbox sync stop requested",
@@ -191,6 +429,12 @@ def ingest_stop():
                 "skipped": running_run.get("skipped", 0),
                 "errors": running_run.get("errors", 0),
                 "error_message": "Mailbox sync stop requested after worker had already finished",
+            })
+            create_ingest_event(conn, {
+                "run_id": running_run["id"],
+                "level": "warning",
+                "stage": "scheduler",
+                "message": "Worker had already stopped; run marked as cancelled.",
             })
             return jsonify({
                 "stopping": False,
@@ -206,7 +450,10 @@ def ingest_stop():
 def database_reset():
     conn = _db()
     try:
-        if has_running_ingest_run(conn) or is_ingest_running():
+        live_worker = is_ingest_running()
+        running_run = _reconcile_stale_running_run(conn, live_worker=live_worker)
+
+        if running_run or live_worker:
             return jsonify({"error": "Stop mailbox sync before emptying the database"}), 409
 
         reset_database(conn)
@@ -222,6 +469,9 @@ def database_reset():
 def ingest_status():
     conn = _db()
     try:
+        live_worker = is_ingest_running()
+        _reconcile_stale_running_run(conn, live_worker=live_worker)
+
         runs = get_ingest_runs(conn)
         last_run = runs[0] if runs else None
         last_completed_run = next(
@@ -233,10 +483,44 @@ def ingest_status():
         )
 
         return jsonify({
-            "running": is_ingest_running() or any(run["status"] == "running" for run in runs),
+            "running": live_worker or any(run["status"] == "running" for run in runs),
             "last_run": last_run,
             "last_completed_run": last_completed_run,
             "runs": runs,
+        })
+    finally:
+        conn.close()
+
+
+@api_route("/ingest/logs", methods=["GET"])
+def ingest_logs():
+    conn = _db()
+    try:
+        requested_run_id = request.args.get("run_id", type=int)
+        since_id = request.args.get("since_id", type=int)
+        limit = request.args.get("limit", default=250, type=int)
+
+        live_worker = is_ingest_running()
+        running_run = _reconcile_stale_running_run(conn, live_worker=live_worker)
+        latest_run = get_latest_ingest_run(conn)
+
+        target_run_id = requested_run_id
+        if target_run_id is None:
+            if running_run:
+                target_run_id = running_run["id"]
+            elif latest_run:
+                target_run_id = latest_run["id"]
+
+        events = []
+        if target_run_id is not None:
+            events = get_ingest_events(conn, run_id=target_run_id, since_id=since_id, limit=limit)
+
+        return jsonify({
+            "run_id": target_run_id,
+            "last_event_id": events[-1]["id"] if events else since_id,
+            "running": live_worker or bool(running_run),
+            "events": events,
+            "last_run": latest_run,
         })
     finally:
         conn.close()

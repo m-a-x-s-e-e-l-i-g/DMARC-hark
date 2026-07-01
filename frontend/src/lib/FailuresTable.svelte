@@ -33,7 +33,7 @@
     <div>
       <p class="eyebrow">Failures</p>
       <h2>Recent issues worth checking</h2>
-      <p class="subcopy">These are the records where DMARC did not align. The badges separate what authenticated from what actually matched your domain.</p>
+      <p class="subcopy">These records failed DMARC alignment. SPF/DKIM may authenticate, but DMARC still fails if domains do not align.</p>
     </div>
     <div class="failure-summary">
       <span>{rejectCount} reject</span>
@@ -52,7 +52,7 @@
               <p>
                 {fmtDate(row.date_begin)}
                 {#if row.header_from} for {row.header_from}{/if}
-                {#if row.override_reason_type} · reason: {row.override_reason_type}{/if}
+                {#if row.override_reason_type} · failure reason: {row.override_reason_type}{/if}
               </p>
             </div>
             <span class="count-pill">{row.count ?? 0}</span>
@@ -67,7 +67,16 @@
           </div>
 
           {#if row.override_reason_comment}
-            <p class="reason-note">{row.override_reason_comment}</p>
+            <p class="reason-note">Failure details: {row.override_reason_comment}</p>
+          {/if}
+
+          {#if row.envelope_from || row.spf_domain || row.dkim_domain || row.dkim_selector}
+            <p class="identity-note">
+              {#if row.envelope_from}SPF identity (envelope_from): {row.envelope_from}. {/if}
+              {#if row.spf_domain}SPF evaluated domain: {row.spf_domain}. {/if}
+              {#if row.dkim_domain}DKIM identity (d=): {row.dkim_domain}. {/if}
+              {#if row.dkim_selector}DKIM selector: {row.dkim_selector}.{/if}
+            </p>
           {/if}
         </article>
       {/each}
@@ -88,6 +97,10 @@
               <th>DKIM Auth</th>
               <th>DKIM Aligned</th>
               <th>Header From</th>
+              <th>Envelope From</th>
+              <th>SPF Domain</th>
+              <th>DKIM Domain</th>
+              <th>DKIM Selector</th>
               <th>Reason</th>
             </tr>
           </thead>
@@ -113,6 +126,10 @@
                   <span class="badge {row.dkim_alignment === 'pass' ? 'ok' : 'bad'}">{row.dkim_alignment ?? '—'}</span>
                 </td>
                 <td>{row.header_from ?? '—'}</td>
+                <td>{row.envelope_from ?? '—'}</td>
+                <td>{row.spf_domain ?? '—'}</td>
+                <td>{row.dkim_domain ?? '—'}</td>
+                <td>{row.dkim_selector ?? '—'}</td>
                 <td>{row.override_reason_type ?? '—'}</td>
               </tr>
             {/each}
@@ -227,6 +244,12 @@
   .reason-note {
     color: #64748b;
     font-size: 0.88rem;
+    line-height: 1.45;
+  }
+
+  .identity-note {
+    color: #475569;
+    font-size: 0.84rem;
     line-height: 1.45;
   }
 

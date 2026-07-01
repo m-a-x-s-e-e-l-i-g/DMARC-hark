@@ -69,6 +69,25 @@ def init_db(db_path):
             started_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
             finished_at     DATETIME
         );
+
+        CREATE TABLE IF NOT EXISTS ingest_events (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id          INTEGER NOT NULL REFERENCES ingest_runs(id),
+            level           TEXT NOT NULL DEFAULT 'info',
+            stage           TEXT NOT NULL,
+            message         TEXT NOT NULL,
+            created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS ip_geo_cache (
+            ip_address       TEXT PRIMARY KEY,
+            country_code     TEXT,
+            country_name     TEXT,
+            latitude         REAL,
+            longitude        REAL,
+            provider         TEXT,
+            updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
     """)
 
     _ensure_columns(conn, "reports", {
@@ -293,7 +312,10 @@ def reset_database(conn):
     conn.execute("DELETE FROM records")
     conn.execute("DELETE FROM reports")
     conn.execute("DELETE FROM ingest_runs")
-    conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('records', 'reports', 'ingest_runs')")
+    conn.execute("DELETE FROM ingest_events")
+    conn.execute(
+        "DELETE FROM sqlite_sequence WHERE name IN ('records', 'reports', 'ingest_runs', 'ingest_events')"
+    )
     conn.commit()
 
 
@@ -334,6 +356,55 @@ def update_ingest_run(conn, run_id, data):
         },
     )
     conn.commit()
+
+
+def create_ingest_event(conn, data):
+    cursor = conn.execute(
+        """
+        INSERT INTO ingest_events (run_id, level, stage, message)
+        VALUES (:run_id, :level, :stage, :message)
+        """,
+        {
+            "run_id": data["run_id"],
+            "level": data.get("level", "info"),
+            "stage": data.get("stage", "worker"),
+            "message": data["message"],
+        },
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def get_ingest_events(conn, run_id=None, since_id=None, limit=250):
+    safe_limit = max(1, min(int(limit), 500))
+
+    query = [
+        """
+        SELECT id, run_id, level, stage, message, created_at
+        FROM ingest_events
+        """
+    ]
+    params = []
+    conditions = []
+
+    if run_id is not None:
+        conditions.append("run_id = ?")
+        params.append(run_id)
+
+    if since_id is not None:
+        conditions.append("id > ?")
+        params.append(since_id)
+
+    if conditions:
+        query.append("WHERE " + " AND ".join(conditions))
+
+    query.append("ORDER BY id DESC LIMIT ?")
+    params.append(safe_limit)
+
+    rows = conn.execute("\n".join(query), tuple(params)).fetchall()
+    events = [dict(row) for row in rows]
+    events.reverse()
+    return events
 
 
 def get_latest_ingest_run(conn):

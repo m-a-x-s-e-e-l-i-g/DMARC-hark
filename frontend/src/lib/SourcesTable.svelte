@@ -1,13 +1,67 @@
 <script>
-  let { sources } = $props()
+  import mailCampaignsLogo from '../static/images/mailcampaigns-logo.svg'
 
-  const sorted = $derived(
-    sources
-      ? [...sources].sort((a, b) => (b.total_count ?? 0) - (a.total_count ?? 0))
-      : []
+  let { sources } = $props()
+  let sourceFilter = $state('all')
+  let sortMode = $state('volume_desc')
+
+  const sorted = $derived.by(() => {
+    const rows = sources ? [...sources] : []
+    if (sortMode === 'country_asc') {
+      return rows.sort((a, b) => {
+        const countryA = (a.country_name ?? 'Unknown').toLowerCase()
+        const countryB = (b.country_name ?? 'Unknown').toLowerCase()
+        if (countryA !== countryB) return countryA.localeCompare(countryB)
+        return (b.total_count ?? 0) - (a.total_count ?? 0)
+      })
+    }
+    if (sortMode === 'country_desc') {
+      return rows.sort((a, b) => {
+        const countryA = (a.country_name ?? 'Unknown').toLowerCase()
+        const countryB = (b.country_name ?? 'Unknown').toLowerCase()
+        if (countryA !== countryB) return countryB.localeCompare(countryA)
+        return (b.total_count ?? 0) - (a.total_count ?? 0)
+      })
+    }
+    if (sortMode === 'volume_asc') {
+      return rows.sort((a, b) => (a.total_count ?? 0) - (b.total_count ?? 0))
+    }
+    return rows.sort((a, b) => (b.total_count ?? 0) - (a.total_count ?? 0))
+  })
+
+  const filtered = $derived(
+    sorted.filter((row) => {
+      if (sourceFilter === 'first_party') {
+        return row.is_known_source
+      }
+      if (sourceFilter === 'external') {
+        return !row.is_known_source
+      }
+      return true
+    })
   )
 
-  const topSources = $derived(sorted.slice(0, 5))
+  const topSources = $derived(filtered.slice(0, 5))
+
+  const alignmentWarningRows = $derived(
+    sorted.filter((row) => {
+      const spfAuth = Number(row.spf_auth_pass_count ?? 0)
+      const spfAligned = Number(row.spf_aligned_count ?? 0)
+      const dkimAuth = Number(row.dkim_auth_pass_count ?? 0)
+      const dkimAligned = Number(row.dkim_aligned_count ?? 0)
+      return (spfAuth > spfAligned) || (dkimAuth > dkimAligned)
+    })
+  )
+
+  const suspiciousUnknownRows = $derived(
+    sorted.filter((row) => {
+      const hasFailures = (row.fail_count ?? 0) > 0 || (row.reject_count ?? 0) > 0 || (row.quarantine_count ?? 0) > 0
+      return !row.is_known_source && hasFailures
+    })
+  )
+
+  const firstPartyCount = $derived(sorted.filter((row) => row.is_known_source).length)
+  const externalCount = $derived(sorted.filter((row) => !row.is_known_source).length)
 
   function isSuspicious(row) {
     return (row.fail_count ?? 0) > 0 || (row.reject_count ?? 0) > 0 || (row.quarantine_count ?? 0) > 0
@@ -30,6 +84,14 @@
     if (!total) return ''
     return passes >= total ? 'ok' : 'bad'
   }
+
+  function trustBadgeClass(row) {
+    return row.is_known_source ? 'ok' : 'warn'
+  }
+
+  function trustBadgeLabel(row) {
+    return row.is_known_source ? 'MailCampaigns' : 'External or unknown source'
+  }
 </script>
 
 <section class="table-section">
@@ -37,12 +99,44 @@
     <div>
       <p class="eyebrow">Sources</p>
       <h2>Who is sending the most mail</h2>
-      <p class="subcopy">Start here before opening the full source table.</p>
+      <p class="subcopy">source_ip tells you where mail originated. Focus on unknown IPs first, then verify SPF/DKIM alignment.</p>
+    </div>
+    <div class="filter-row" role="group" aria-label="Filter by source trust">
+      <button class:active-filter={sourceFilter === 'all'} onclick={() => sourceFilter = 'all'}>
+        All ({sorted.length})
+      </button>
+      <button class:active-filter={sourceFilter === 'first_party'} onclick={() => sourceFilter = 'first_party'}>
+        MailCampaigns ({firstPartyCount})
+      </button>
+      <button class:active-filter={sourceFilter === 'external'} onclick={() => sourceFilter = 'external'}>
+        External/Unknown ({externalCount})
+      </button>
+    </div>
+    <div class="sort-row">
+      <label for="sources-sort">Sort by</label>
+      <select id="sources-sort" bind:value={sortMode}>
+        <option value="volume_desc">Volume (high to low)</option>
+        <option value="volume_asc">Volume (low to high)</option>
+        <option value="country_asc">Country (A-Z)</option>
+        <option value="country_desc">Country (Z-A)</option>
+      </select>
     </div>
   </div>
   {#if sorted.length === 0}
     <p class="empty">No source data.</p>
   {:else}
+    {#if alignmentWarningRows.length > 0}
+      <p class="callout warning">
+        Alignment warning: {alignmentWarningRows.length} source{alignmentWarningRows.length === 1 ? '' : 's'} authenticated mail, but the authenticated domain did not fully match the visible From domain.
+      </p>
+    {/if}
+
+    {#if suspiciousUnknownRows.length > 0}
+      <p class="callout danger">
+        Suspicious IP warning: {suspiciousUnknownRows.length} external/unknown source{ suspiciousUnknownRows.length === 1 ? '' : 's'} is sending failing mail. Review these first.
+      </p>
+    {/if}
+
     <div class="source-list">
       {#each topSources as row}
         <article class:suspicious-card={isSuspicious(row)} class="source-card">
@@ -55,6 +149,12 @@
           </div>
 
           <div class="source-meta">
+            <span class="badge trust-badge {trustBadgeClass(row)}">
+              {#if row.is_known_source}
+                <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
+              {/if}
+              {trustBadgeLabel(row)}
+            </span>
             <span class="badge {actionClass(row)}">{actionLabel(row)}</span>
             <span class="badge {passBadgeClass(row.pass_count, row.total_count)}">DMARC {row.pass_count ?? 0}/{row.total_count ?? 0}</span>
             <span class="badge {passBadgeClass(row.spf_aligned_count, row.total_count)}">SPF aligned {row.spf_aligned_count ?? 0}/{row.total_count ?? 0}</span>
@@ -74,6 +174,8 @@
           <thead>
             <tr>
               <th>IP Address</th>
+              <th>Trust</th>
+              <th>Country</th>
               <th>Sending Domain</th>
               <th>Count</th>
               <th>Action</th>
@@ -83,7 +185,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each sorted as row}
+            {#each filtered as row}
               <tr class={isSuspicious(row) ? 'suspicious' : ''}>
                 <td>
                   {row.source_ip ?? '—'}
@@ -91,6 +193,15 @@
                     <span class="warn-badge">Needs review</span>
                   {/if}
                 </td>
+                <td>
+                  <span class="badge trust-badge {trustBadgeClass(row)}">
+                    {#if row.is_known_source}
+                      <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
+                    {/if}
+                    {trustBadgeLabel(row)}
+                  </span>
+                </td>
+                <td>{row.country_name ?? 'Unknown'}</td>
                 <td>{row.header_from ?? row.envelope_from ?? '—'}</td>
                 <td>{row.total_count ?? '—'}</td>
                 <td>
@@ -123,6 +234,52 @@
     margin-bottom: 0.85rem;
   }
 
+  .filter-row {
+    margin-top: 0.65rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .sort-row {
+    margin-top: 0.55rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .sort-row label {
+    font-size: 0.78rem;
+    color: #475569;
+    font-weight: 600;
+  }
+
+  .sort-row select {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 0.25rem 0.4rem;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 0.8rem;
+  }
+
+  .filter-row button {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    border-radius: 999px;
+    padding: 0.28rem 0.65rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .filter-row button.active-filter {
+    background: #eff6ff;
+    border-color: #93c5fd;
+    color: #1e3a8a;
+  }
+
   .eyebrow {
     font-size: 0.74rem;
     font-weight: 700;
@@ -147,6 +304,27 @@
   .source-list {
     display: grid;
     gap: 0.85rem;
+  }
+
+  .callout {
+    margin-bottom: 0.8rem;
+    padding: 0.68rem 0.82rem;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    line-height: 1.45;
+    border: 1px solid transparent;
+  }
+
+  .callout.warning {
+    background: #fff9ec;
+    border-color: #fcd9a1;
+    color: #92400e;
+  }
+
+  .callout.danger {
+    background: #fff1f2;
+    border-color: #fecdd3;
+    color: #9f1239;
   }
 
   .source-card {
@@ -267,6 +445,19 @@
     border-radius: 4px;
     font-size: 0.75rem;
     font-weight: 500;
+  }
+
+  .trust-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .trust-logo {
+    width: 0.78rem;
+    height: 0.78rem;
+    object-fit: contain;
+    flex-shrink: 0;
   }
 
   .badge.ok {

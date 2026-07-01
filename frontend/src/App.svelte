@@ -1,16 +1,29 @@
 <script>
-  import { onDestroy, onMount } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import Svelecte from 'svelecte'
-  import { getDomains, getDomainSummary, getDomainSources, getDomainFailures,
-           getDomainTrend, getIngestStatus, triggerIngest, stopIngest, resetDatabase } from './lib/api.js'
+  import {
+    getDomains,
+    getDomainSummary,
+    getDomainSources,
+    getDomainFailures,
+    getDomainTrend,
+    getIngestStatus,
+    triggerIngest,
+    stopIngest,
+    resetDatabase,
+    getIngestLogs
+  } from './lib/api.js'
   import InsightsPanel from './lib/InsightsPanel.svelte'
   import SummaryCards from './lib/SummaryCards.svelte'
   import Charts from './lib/Charts.svelte'
   import SourcesTable from './lib/SourcesTable.svelte'
   import FailuresTable from './lib/FailuresTable.svelte'
   import IngestHistory from './lib/IngestHistory.svelte'
+  import ReportExplainer from './lib/ReportExplainer.svelte'
+  import GeoPanel from './lib/GeoPanel.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
+  const MAX_CONSOLE_LINES = 500
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -27,14 +40,50 @@
   let stopRequested = $state(false)
   let stopBusy = $state(false)
   let resetBusy = $state(false)
+  let ingestConsoleOpen = $state(false)
+  let ingestConsoleLines = $state([])
+  let ingestConsoleRunId = $state(null)
   let ingestStatusTimer = null
   let ingestPollTimer = null
+  let ingestConsoleLastEventId = 0
+  let ingestConsoleBody = null
   let preferredDomain = ''
   let lastLoadedDomain = ''
   let liveRefreshBusy = false
+  let keydownListener = null
 
   onMount(async () => {
-    preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
+    if (typeof window !== 'undefined') {
+      keydownListener = (event) => {
+        if (event.key === 'Escape' && ingestConsoleOpen) {
+          event.preventDefault()
+          toggleIngestConsole(false)
+          return
+        }
+
+        const isTildeShortcut = event.code === 'Backquote' || event.key === '`' || event.key === '~'
+        if (!isTildeShortcut) {
+          return
+        }
+
+        if (event.metaKey || event.ctrlKey || event.altKey) {
+          return
+        }
+
+        const tagName = event.target?.tagName?.toLowerCase()
+        const editing = event.target?.isContentEditable || tagName === 'input' || tagName === 'textarea' || tagName === 'select'
+        if (editing) {
+          return
+        }
+
+        event.preventDefault()
+        toggleIngestConsole()
+      }
+
+      window.addEventListener('keydown', keydownListener)
+      preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
+    }
+
     await Promise.all([loadDomains(), loadIngestState()])
     if (selectedDomain) {
       await loadDomainData(selectedDomain)
@@ -51,7 +100,112 @@
     if (ingestPollTimer) {
       clearInterval(ingestPollTimer)
     }
+
+    if (keydownListener && typeof window !== 'undefined') {
+      window.removeEventListener('keydown', keydownListener)
+    }
   })
+
+  async function scrollConsoleToBottom() {
+    if (!ingestConsoleOpen || !ingestConsoleBody) {
+      return
+    }
+
+    await tick()
+    ingestConsoleBody.scrollTop = ingestConsoleBody.scrollHeight
+  }
+
+  function updateConsoleRunId(nextRunId) {
+    const normalizedRunId = Number.isInteger(nextRunId) ? nextRunId : null
+    if (normalizedRunId === ingestConsoleRunId) {
+      return
+    }
+
+    ingestConsoleRunId = normalizedRunId
+    ingestConsoleLines = []
+    ingestConsoleLastEventId = 0
+  }
+
+  async function loadIngestLogs({ fullReload = false } = {}) {
+    try {
+      const hasRunId = Number.isInteger(ingestConsoleRunId)
+      const payload = await getIngestLogs({
+        runId: hasRunId ? ingestConsoleRunId : undefined,
+        sinceId: hasRunId && !fullReload && ingestConsoleLastEventId > 0 ? ingestConsoleLastEventId : undefined,
+        limit: fullReload ? 320 : 120
+      })
+
+      const payloadRunId = Number.isInteger(payload.run_id) ? payload.run_id : null
+      const runChanged = payloadRunId !== ingestConsoleRunId
+
+      if (runChanged) {
+        ingestConsoleRunId = payloadRunId
+        ingestConsoleLines = []
+        ingestConsoleLastEventId = 0
+      }
+
+      const events = payload.events ?? []
+      const shouldReplaceLines = fullReload || runChanged
+
+      if (shouldReplaceLines) {
+        ingestConsoleLines = events.slice(-MAX_CONSOLE_LINES)
+      } else if (events.length > 0) {
+        const existingIds = new Set(ingestConsoleLines.map((entry) => entry.id))
+        const freshEvents = events.filter((entry) => !existingIds.has(entry.id))
+        if (freshEvents.length > 0) {
+          ingestConsoleLines = [...ingestConsoleLines, ...freshEvents].slice(-MAX_CONSOLE_LINES)
+        }
+      }
+
+      if (typeof payload.last_event_id === 'number') {
+        ingestConsoleLastEventId = payload.last_event_id
+      } else if (events.length > 0) {
+        ingestConsoleLastEventId = events[events.length - 1].id
+      } else if (shouldReplaceLines) {
+        ingestConsoleLastEventId = 0
+      }
+
+      await scrollConsoleToBottom()
+    } catch {
+      // Keep main dashboard errors focused on ingest/report failures.
+    }
+  }
+
+  async function toggleIngestConsole(forceOpen = null) {
+    const nextOpen = typeof forceOpen === 'boolean' ? forceOpen : !ingestConsoleOpen
+    ingestConsoleOpen = nextOpen
+    refreshIngestPolling()
+
+    if (nextOpen) {
+      await loadIngestLogs({ fullReload: ingestConsoleLines.length === 0 })
+      await scrollConsoleToBottom()
+    }
+  }
+
+  function clearIngestConsole() {
+    if (ingestConsoleLines.length > 0) {
+      ingestConsoleLastEventId = ingestConsoleLines[ingestConsoleLines.length - 1].id
+    }
+    ingestConsoleLines = []
+  }
+
+  function formatConsoleTimestamp(timestamp) {
+    if (!timestamp) {
+      return '--:--:--'
+    }
+
+    const normalized = timestamp.includes('T') ? timestamp : timestamp.replace(' ', 'T')
+    const date = new Date(`${normalized}Z`)
+    if (Number.isNaN(date.getTime())) {
+      return timestamp
+    }
+
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  }
+
+  function formatConsoleLevel(level) {
+    return (level ?? 'info').toUpperCase()
+  }
 
   async function loadDomains({ background = false } = {}) {
     try {
@@ -179,6 +333,9 @@
       lastCompletedIngest = data.last_completed_run ?? null
       ingestRunning = backendRunning
 
+      updateConsoleRunId(data.last_run?.id ?? null)
+      await loadIngestLogs({ fullReload: ingestConsoleLastEventId === 0 })
+
       if (!wasRunning && backendRunning) {
         stopRequested = false
         setIngestStatus('Mailbox sync is running. New results will appear automatically.', null)
@@ -222,9 +379,10 @@
       clearInterval(ingestPollTimer)
     }
 
+    const pollEveryMs = ingestRunning ? 2000 : ingestConsoleOpen ? 4000 : 15000
     ingestPollTimer = setInterval(() => {
       loadIngestState()
-    }, ingestRunning ? 2000 : 15000)
+    }, pollEveryMs)
   }
 
   function formatIngestStatus(stats) {
@@ -262,6 +420,11 @@
 
     try {
       const res = await triggerIngest()
+      if (res.run?.id) {
+        updateConsoleRunId(res.run.id)
+        await loadIngestLogs({ fullReload: true })
+      }
+
       ingestRuns = res.run ? [res.run, ...ingestRuns.filter((run) => run.id !== res.run.id)] : ingestRuns
       setIngestStatus(res.message ?? 'Mailbox sync started. New results will appear automatically.', null)
     } catch (e) {
@@ -310,6 +473,7 @@
       trend = []
       ingestRuns = []
       lastCompletedIngest = null
+      updateConsoleRunId(null)
       await loadDomains()
       await loadIngestState()
       setIngestStatus(res.message ?? 'Database emptied.')
@@ -341,6 +505,13 @@
         </div>
       {/if}
       <div class="action-group">
+        <button
+          onclick={() => toggleIngestConsole()}
+          class="action-btn console-btn"
+          aria-pressed={ingestConsoleOpen}
+        >
+          {ingestConsoleOpen ? 'Hide console' : 'Show console'}
+        </button>
         <button
           onclick={handleIngest}
           class="action-btn primary-btn"
@@ -378,6 +549,48 @@
     </div>
   </header>
 
+  <section class="sync-console" class:open={ingestConsoleOpen} aria-label="Mailbox sync console">
+    <div class="console-toolbar">
+      <div class="console-heading">
+        <p class="console-title">Mailbox Sync Console</p>
+        <p class="console-meta">
+          {#if ingestConsoleRunId}
+            Run #{ingestConsoleRunId} · {ingestRunning ? 'live' : 'idle'} · ~ toggles · Esc closes
+          {:else}
+            No sync run selected yet · ~ toggles · Esc closes
+          {/if}
+        </p>
+      </div>
+      <div class="console-actions">
+        <button class="console-action" onclick={clearIngestConsole}>Clear</button>
+        <button class="console-action" onclick={() => toggleIngestConsole(false)}>Close</button>
+      </div>
+    </div>
+
+    <div class="console-output" bind:this={ingestConsoleBody}>
+      {#if ingestConsoleLines.length === 0}
+        <p class="console-empty">
+          {#if ingestRunning}
+            Mailbox sync is running. Waiting for the first event...
+          {:else if ingestConsoleRunId}
+            No events recorded for this sync run.
+          {:else}
+            Start a mailbox sync to stream events here.
+          {/if}
+        </p>
+      {:else}
+        {#each ingestConsoleLines as entry (entry.id)}
+          <div class={`console-line level-${entry.level ?? 'info'}`}>
+            <span class="console-time">{formatConsoleTimestamp(entry.created_at)}</span>
+            <span class="console-stage">{entry.stage ?? 'worker'}</span>
+            <span class="console-level">{formatConsoleLevel(entry.level)}</span>
+            <span class="console-message">{entry.message}</span>
+          </div>
+        {/each}
+      {/if}
+    </div>
+  </section>
+
   {#if ingestStatus}
     <div class="toast">{ingestStatus}</div>
   {/if}
@@ -396,8 +609,10 @@
     <div class="loading">Loading…</div>
   {:else if selectedDomain}
     <InsightsPanel domain={selectedDomain} {summary} {sources} {failures} {trend} />
+    <ReportExplainer {summary} {sources} {failures} />
     <SummaryCards {summary} />
     <Charts {summary} {trend} />
+    <GeoPanel {sources} />
     <SourcesTable {sources} />
     <FailuresTable {failures} />
   {:else}
@@ -605,6 +820,23 @@
     background: #ffe4e6;
   }
 
+  .console-btn {
+    background: #0f172a;
+    border-color: #334155;
+    color: #cbd5e1;
+  }
+
+  .console-btn:hover {
+    background: #111f36;
+    border-color: #475569;
+  }
+
+  .console-btn[aria-pressed='true'] {
+    background: #1d4ed8;
+    border-color: #60a5fa;
+    color: #dbeafe;
+  }
+
   .action-btn:disabled {
     background: #94a3b8;
     border-color: #94a3b8;
@@ -624,6 +856,142 @@
   .subtle-spinner {
     border-color: rgba(15, 23, 42, 0.18);
     border-top-color: currentColor;
+  }
+
+  .sync-console {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: min(48vh, 420px);
+    display: flex;
+    flex-direction: column;
+    background: radial-gradient(circle at top right, #12243f 0%, #08111d 42%, #040b12 100%);
+    color: #e2e8f0;
+    border-bottom: 1px solid #1f3b56;
+    transform: translateY(calc(-100% - 16px));
+    transition: transform 220ms cubic-bezier(0.26, 0.82, 0.32, 1), box-shadow 220ms ease;
+    box-shadow: none;
+    z-index: 35;
+  }
+
+  .sync-console.open {
+    transform: translateY(0);
+    box-shadow: 0 18px 40px rgba(2, 8, 23, 0.62);
+  }
+
+  .console-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.85rem 1rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+    background: linear-gradient(90deg, rgba(15, 23, 42, 0.95), rgba(17, 24, 39, 0.9));
+  }
+
+  .console-heading {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  .console-title {
+    font-size: 0.86rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #bfdbfe;
+    font-weight: 700;
+  }
+
+  .console-meta {
+    font-size: 0.78rem;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .console-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .console-action {
+    padding: 0.32rem 0.7rem;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.4);
+    background: rgba(15, 23, 42, 0.35);
+    color: #dbeafe;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .console-action:hover {
+    background: rgba(30, 64, 175, 0.35);
+    border-color: rgba(147, 197, 253, 0.8);
+  }
+
+  .console-output {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0.7rem 0.8rem 0.9rem;
+    font-family: 'Cascadia Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+    font-size: 0.8rem;
+    line-height: 1.5;
+  }
+
+  .console-empty {
+    color: #64748b;
+    padding: 0.3rem;
+  }
+
+  .console-line {
+    display: grid;
+    grid-template-columns: 78px 88px 66px minmax(0, 1fr);
+    gap: 0.55rem;
+    align-items: baseline;
+    padding: 0.2rem 0.38rem;
+    border-radius: 6px;
+  }
+
+  .console-line:nth-child(2n) {
+    background: rgba(15, 23, 42, 0.34);
+  }
+
+  .console-time {
+    color: #94a3b8;
+  }
+
+  .console-stage {
+    color: #86efac;
+    text-transform: lowercase;
+  }
+
+  .console-level {
+    color: #93c5fd;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-size: 0.72rem;
+  }
+
+  .console-message {
+    color: #e2e8f0;
+    word-break: break-word;
+  }
+
+  .console-line.level-warning .console-level,
+  .console-line.level-warning .console-message {
+    color: #fcd34d;
+  }
+
+  .console-line.level-error .console-level,
+  .console-line.level-error .console-message {
+    color: #fca5a5;
   }
 
   .toast {
@@ -678,6 +1046,30 @@
 
     .action-btn {
       justify-content: center;
+    }
+
+    .sync-console {
+      height: min(62vh, 460px);
+    }
+
+    .console-toolbar {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .console-actions {
+      width: 100%;
+    }
+
+    .console-action {
+      flex: 1;
+      text-align: center;
+    }
+
+    .console-line {
+      grid-template-columns: 74px 74px 58px minmax(0, 1fr);
+      gap: 0.45rem;
+      font-size: 0.76rem;
     }
   }
 
