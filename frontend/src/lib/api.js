@@ -53,3 +53,18 @@ export const getIngestLogs = ({ runId, sinceId, limit } = {}) => {
   const query = params.toString()
   return request(`/ingest/logs${query ? `?${query}` : ''}`)
 }
+
+export const getIngestStreamUrl = ({ runId, sinceId } = {}) => {
+  const params = new URLSearchParams()
+
+  if (Number.isInteger(runId)) {
+    params.set('run_id', String(runId))
+  }
+
+  if (Number.isInteger(sinceId)) {
+    params.set('since_id', String(sinceId))
+  }
+
+  const query = params.toString()
+  return `${BASE}/ingest/stream${query ? `?${query}` : ''}`
+}

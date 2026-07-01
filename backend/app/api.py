@@ -2,11 +2,12 @@ import os
 import ipaddress
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from app.database import (
     create_ingest_event,
@@ -83,6 +84,10 @@ def _reconcile_stale_running_run(conn, live_worker=None):
         "message": "Detected stale running ingest state with no active worker. Run marked as cancelled.",
     })
     return None
+
+
+def _sse_encode(event_name, payload):
+    return f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
 def _load_known_source_networks():
@@ -509,6 +514,57 @@ def ingest_status():
         })
     finally:
         conn.close()
+
+
+@api_route("/ingest/stream", methods=["GET"])
+def ingest_stream():
+    requested_run_id = request.args.get("run_id", type=int)
+    since_id = request.args.get("since_id", default=0, type=int)
+
+    def stream_events():
+        conn = _db()
+        active_run_id = requested_run_id
+        last_event_id = max(0, int(since_id or 0))
+
+        try:
+            while True:
+                live_worker = is_ingest_running()
+                running_run = _reconcile_stale_running_run(conn, live_worker=live_worker)
+                latest_run = get_latest_ingest_run(conn)
+
+                next_run_id = active_run_id
+                if next_run_id is None:
+                    if running_run:
+                        next_run_id = running_run.get("id")
+                    elif latest_run:
+                        next_run_id = latest_run.get("id")
+
+                if next_run_id != active_run_id:
+                    active_run_id = next_run_id
+                    last_event_id = 0
+                    yield _sse_encode("run", {"run_id": active_run_id})
+
+                if active_run_id is not None:
+                    events = get_ingest_events(conn, run_id=active_run_id, since_id=last_event_id, limit=250)
+                    for event in events:
+                        event_id = event.get("id")
+                        if isinstance(event_id, int):
+                            last_event_id = max(last_event_id, event_id)
+                        yield _sse_encode("ingest_event", event)
+
+                # Keep the connection alive for proxies and browser EventSource clients.
+                yield ": ping\n\n"
+                time.sleep(0.75)
+        except GeneratorExit:
+            return
+        finally:
+            conn.close()
+
+    response = Response(stream_with_context(stream_events()), mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["Connection"] = "keep-alive"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
 
 
 @api_route("/ingest/logs", methods=["GET"])

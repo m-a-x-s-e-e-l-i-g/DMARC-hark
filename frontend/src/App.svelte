@@ -11,7 +11,8 @@
     triggerIngest,
     stopIngest,
     resetDatabase,
-    getIngestLogs
+    getIngestLogs,
+    getIngestStreamUrl
   } from './lib/api.js'
   import InsightsPanel from './lib/InsightsPanel.svelte'
   import SummaryCards from './lib/SummaryCards.svelte'
@@ -25,6 +26,8 @@
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
   const MAX_CONSOLE_LINES = 500
   const LIVE_REFRESH_INTERVAL_MS = 15000
+  const STREAM_RECONNECT_DELAY_MS = 2000
+  const STREAM_REFRESH_THROTTLE_MS = 1200
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -36,6 +39,7 @@
   let error = $state(null)
   let ingestStatus = $state(null)
   let ingestRunning = $state(false)
+  let ingestProgressPercent = $state(null)
   let ingestRuns = $state([])
   let lastCompletedIngest = $state(null)
   let stopRequested = $state(false)
@@ -46,12 +50,16 @@
   let ingestConsoleRunId = $state(null)
   let ingestStatusTimer = null
   let ingestPollTimer = null
+  let ingestStream = null
+  let ingestStreamReconnectTimer = null
+  let ingestStreamConnected = $state(false)
   let ingestConsoleLastEventId = 0
   let ingestConsoleBody = null
   let preferredDomain = ''
   let lastLoadedDomain = ''
   let liveRefreshBusy = false
   let lastLiveRefreshAt = 0
+  let lastStreamRefreshAt = 0
   let keydownListener = null
 
   onMount(async () => {
@@ -92,6 +100,7 @@
       await loadDomainData(selectedDomain)
     }
 
+    connectIngestStream()
     refreshIngestPolling()
   })
 
@@ -102,6 +111,12 @@
 
     if (ingestPollTimer) {
       clearInterval(ingestPollTimer)
+    }
+
+    disconnectIngestStream()
+    if (ingestStreamReconnectTimer) {
+      clearTimeout(ingestStreamReconnectTimer)
+      ingestStreamReconnectTimer = null
     }
 
     if (keydownListener && typeof window !== 'undefined') {
@@ -127,6 +142,226 @@
     ingestConsoleRunId = normalizedRunId
     ingestConsoleLines = []
     ingestConsoleLastEventId = 0
+    ingestProgressPercent = null
+  }
+
+  function toSafeNumber(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value
+    }
+
+    if (typeof value === 'string' && value.trim() !== '') {
+      const parsed = Number(value)
+      return Number.isFinite(parsed) ? parsed : 0
+    }
+
+    return 0
+  }
+
+  function toProgressPercent(completed, total) {
+    const totalSafe = toSafeNumber(total)
+    if (totalSafe <= 0) {
+      return null
+    }
+
+    const completedSafe = Math.max(0, Math.min(toSafeNumber(completed), totalSafe))
+    return Math.round((completedSafe / totalSafe) * 100)
+  }
+
+  function progressFromRun(run) {
+    if (!run || run.status !== 'running') {
+      return null
+    }
+
+    const fetched = toSafeNumber(run.fetched)
+    if (fetched <= 0) {
+      return null
+    }
+
+    const imported = toSafeNumber(run.imported)
+    const skipped = toSafeNumber(run.skipped)
+    const errors = toSafeNumber(run.errors)
+    return toProgressPercent(imported + skipped + errors, fetched)
+  }
+
+  function parseProgressFromLogMessage(message) {
+    if (typeof message !== 'string' || message.length === 0) {
+      return null
+    }
+
+    let match = message.match(/Finished message\s+(\d+)\/(\d+)/i)
+    if (match) {
+      return toProgressPercent(Number(match[1]), Number(match[2]))
+    }
+
+    match = message.match(/Fetching message\s+(\d+)\/(\d+)/i)
+    if (match) {
+      const current = Number(match[1])
+      const total = Number(match[2])
+      return toProgressPercent(Math.max(current - 1, 0), total)
+    }
+
+    match = message.match(/Found\s+(\d+)\s+unseen message\(s\)/i)
+    if (match) {
+      return toProgressPercent(0, Number(match[1]))
+    }
+
+    return null
+  }
+
+  function progressFromLogs(lines) {
+    if (!Array.isArray(lines) || lines.length === 0) {
+      return null
+    }
+
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const message = lines[i]?.message
+      const progress = parseProgressFromLogMessage(message)
+      if (progress !== null) {
+        return progress
+      }
+    }
+
+    return null
+  }
+
+  function refreshIngestProgress() {
+    if (!ingestRunning) {
+      ingestProgressPercent = null
+      return
+    }
+
+    const progressFromCurrentLogs = progressFromLogs(ingestConsoleLines)
+    if (progressFromCurrentLogs !== null) {
+      ingestProgressPercent = progressFromCurrentLogs
+      return
+    }
+
+    const runningRun = ingestRuns.find((run) => run?.status === 'running')
+    ingestProgressPercent = progressFromRun(runningRun)
+  }
+
+  function formatSyncButtonLabel() {
+    if (!ingestRunning) {
+      return 'Start sync'
+    }
+
+    if (ingestProgressPercent === null) {
+      return 'Sync running'
+    }
+
+    return `Sync running ${ingestProgressPercent}%`
+  }
+
+  function disconnectIngestStream() {
+    if (ingestStream) {
+      ingestStream.close()
+      ingestStream = null
+    }
+    ingestStreamConnected = false
+  }
+
+  function scheduleIngestStreamReconnect() {
+    if (ingestStreamReconnectTimer) {
+      return
+    }
+
+    ingestStreamReconnectTimer = setTimeout(() => {
+      ingestStreamReconnectTimer = null
+      connectIngestStream()
+    }, STREAM_RECONNECT_DELAY_MS)
+  }
+
+  function shouldRefreshFromIngestEvent(entry) {
+    const stage = (entry?.stage ?? '').toLowerCase()
+    return stage === 'import' || stage === 'summary'
+  }
+
+  function queueStreamDataRefresh() {
+    if (!selectedDomain) {
+      return
+    }
+
+    const now = Date.now()
+    if (now - lastStreamRefreshAt < STREAM_REFRESH_THROTTLE_MS) {
+      return
+    }
+
+    lastStreamRefreshAt = now
+    refreshVisibleData({ force: true })
+  }
+
+  async function appendIngestEventFromStream(entry) {
+    if (!entry || typeof entry !== 'object') {
+      return
+    }
+
+    const eventRunId = Number.isInteger(entry.run_id) ? entry.run_id : null
+    if (eventRunId !== null && eventRunId !== ingestConsoleRunId) {
+      updateConsoleRunId(eventRunId)
+    }
+
+    const eventId = Number.isInteger(entry.id) ? entry.id : null
+    if (eventId !== null && ingestConsoleLines.some((line) => line.id === eventId)) {
+      return
+    }
+
+    ingestConsoleLines = [...ingestConsoleLines, entry].slice(-MAX_CONSOLE_LINES)
+
+    if (eventId !== null) {
+      ingestConsoleLastEventId = Math.max(ingestConsoleLastEventId, eventId)
+    }
+
+    refreshIngestProgress()
+    await scrollConsoleToBottom()
+  }
+
+  function connectIngestStream() {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+      return
+    }
+
+    if (ingestStream) {
+      return
+    }
+
+    const streamUrl = getIngestStreamUrl({
+      sinceId: ingestConsoleLastEventId > 0 ? ingestConsoleLastEventId : undefined
+    })
+    const stream = new EventSource(streamUrl)
+    ingestStream = stream
+
+    stream.onopen = () => {
+      ingestStreamConnected = true
+      refreshIngestPolling()
+    }
+
+    stream.addEventListener('run', (event) => {
+      try {
+        const payload = JSON.parse(event.data)
+        updateConsoleRunId(payload?.run_id ?? null)
+      } catch {
+        // Ignore malformed stream payloads.
+      }
+    })
+
+    stream.addEventListener('ingest_event', (event) => {
+      try {
+        const payload = JSON.parse(event.data)
+        appendIngestEventFromStream(payload)
+        if (shouldRefreshFromIngestEvent(payload)) {
+          queueStreamDataRefresh()
+        }
+      } catch {
+        // Ignore malformed stream payloads.
+      }
+    })
+
+    stream.onerror = () => {
+      disconnectIngestStream()
+      refreshIngestPolling()
+      scheduleIngestStreamReconnect()
+    }
   }
 
   async function loadIngestLogs({ fullReload = false } = {}) {
@@ -167,6 +402,8 @@
       } else if (shouldReplaceLines) {
         ingestConsoleLastEventId = 0
       }
+
+      refreshIngestProgress()
 
       await scrollConsoleToBottom()
     } catch {
@@ -342,6 +579,7 @@
       ingestRuns = data.runs ?? []
       lastCompletedIngest = data.last_completed_run ?? null
       ingestRunning = backendRunning
+      refreshIngestProgress()
 
       updateConsoleRunId(data.last_run?.id ?? null)
       await loadIngestLogs({ fullReload: ingestConsoleLastEventId === 0 })
@@ -391,7 +629,18 @@
       clearInterval(ingestPollTimer)
     }
 
-    const pollEveryMs = ingestRunning ? 2000 : ingestConsoleOpen ? 4000 : 15000
+    const pollEveryMs = ingestStreamConnected
+      ? ingestRunning
+        ? 10000
+        : ingestConsoleOpen
+          ? 8000
+          : 20000
+      : ingestRunning
+        ? 2000
+        : ingestConsoleOpen
+          ? 4000
+          : 15000
+
     ingestPollTimer = setInterval(() => {
       loadIngestState()
     }, pollEveryMs)
@@ -426,6 +675,7 @@
     if (ingestRunning) return
 
     ingestRunning = true
+    ingestProgressPercent = null
     stopRequested = false
     refreshIngestPolling()
     setIngestStatus('Checking the mailbox and importing reports…', null)
@@ -533,7 +783,7 @@
           {#if ingestRunning && !stopRequested}
             <span class="button-spinner" aria-hidden="true"></span>
           {/if}
-          {ingestRunning ? 'Sync running' : 'Start sync'}
+          {formatSyncButtonLabel()}
         </button>
         <button
           onclick={handleStopIngest}
