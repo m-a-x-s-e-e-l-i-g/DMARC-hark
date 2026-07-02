@@ -16,7 +16,7 @@
   import FleetOverviewWorkspace from './lib/workspaces/FleetOverviewWorkspace.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
-  const MAX_CONSOLE_LINES = 500
+  const MAX_CONSOLE_LINES = 200
   const LIVE_REFRESH_INTERVAL_MS = 15000
   const STREAM_RECONNECT_DELAY_MS = 2000
   const STREAM_REFRESH_THROTTLE_MS = 1200
