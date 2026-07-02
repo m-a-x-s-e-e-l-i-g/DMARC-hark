@@ -19,20 +19,31 @@
     onSelectDomain = () => {}
   } = $props()
 
-  let domainValue = $state('')
+  const pickerValue = $derived(
+    domains.includes(selectedDomain) ? selectedDomain : null
+  )
 
-  $effect(() => {
-    const normalizedDomain = domains.includes(selectedDomain) ? selectedDomain : ''
-    if (domainValue !== normalizedDomain) {
-      domainValue = normalizedDomain
+  function normalizeSelectedDomain(value) {
+    if (typeof value === 'string') {
+      return value.trim()
     }
-  })
 
-  $effect(() => {
-    if (domainValue && domainValue !== selectedDomain) {
-      onSelectDomain(domainValue)
+    if (value && typeof value === 'object') {
+      const candidate = value.value ?? value.label ?? value.id ?? ''
+      return typeof candidate === 'string' ? candidate.trim() : ''
     }
-  })
+
+    return ''
+  }
+
+  function handleDomainChange(nextValue) {
+    const nextDomain = normalizeSelectedDomain(nextValue)
+    if (!nextDomain || nextDomain === selectedDomain) {
+      return
+    }
+
+    onSelectDomain(nextDomain)
+  }
 </script>
 
 <section class="workspace-panel">
@@ -50,7 +61,8 @@
         <div class="domain-picker">
           <Svelecte
             options={domains}
-            bind:value={domainValue}
+            value={pickerValue}
+            onChange={handleDomainChange}
             class="domain-select"
             placeholder="Search domain"
             searchable={true}
@@ -118,10 +130,29 @@
     display: flex;
     align-items: center;
     gap: 0.6rem;
+    position: relative;
+    z-index: 6;
   }
 
   .domain-picker {
     min-width: 220px;
+    position: relative;
+    z-index: 7;
+  }
+
+  .domain-picker :global(.svelecte) {
+    position: relative;
+    z-index: 8;
+  }
+
+  .domain-picker :global(.sv_dropdown) {
+    z-index: 80 !important;
+    pointer-events: auto;
+  }
+
+  .domain-picker :global(.svelecte.is-focused .sv_dropdown),
+  .domain-picker :global(.svelecte.is-open .sv_dropdown) {
+    z-index: 90 !important;
   }
 
   .loading {
