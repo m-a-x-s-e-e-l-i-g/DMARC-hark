@@ -11,6 +11,7 @@
     saveAlertingSettings,
     getAlertingInsights,
     getIngestStatus,
+    getIngestStorage,
     triggerIngest,
     stopIngest,
     getIngestLogs,
@@ -24,6 +25,7 @@
   const STREAM_RECONNECT_DELAY_MS = 2000
   const STREAM_REFRESH_THROTTLE_MS = 1200
   const WORKSPACE_PRELOAD_DELAY_MS = 1800
+  const INGEST_STORAGE_BACKGROUND_REFRESH_INTERVAL_MS = 60000
   const WORKSPACE_QUERY_KEY = 'workspace'
   const DOMAIN_QUERY_KEY = 'domain'
   const WORKSPACES = [
@@ -77,6 +79,10 @@
   let error = $state(null)
   let ingestStatus = $state(null)
   let ingestRunning = $state(false)
+  let ingestStorage = $state(null)
+  let ingestStorageLoading = $state(false)
+  let ingestStorageError = $state(null)
+  let lastIngestStorageFetchAt = 0
   let ingestProgressPercent = $state(null)
   let ingestRuns = $state([])
   let lastCompletedIngest = $state(null)
@@ -769,6 +775,38 @@
     }
   }
 
+  async function loadIngestStorage({ background = false, force = false } = {}) {
+    const now = Date.now()
+
+    if (background && !force && now - lastIngestStorageFetchAt < INGEST_STORAGE_BACKGROUND_REFRESH_INTERVAL_MS) {
+      return
+    }
+
+    if (ingestStorageLoading && !force) {
+      return
+    }
+
+    if (!background) {
+      ingestStorageLoading = true
+      ingestStorageError = null
+    }
+
+    try {
+      const payload = await getIngestStorage({ refresh: force })
+      ingestStorage = payload ?? null
+      ingestStorageError = null
+      lastIngestStorageFetchAt = Date.now()
+    } catch (e) {
+      if (!background) {
+        ingestStorageError = `Failed to load storage metrics: ${e.message}`
+      }
+    } finally {
+      if (!background) {
+        ingestStorageLoading = false
+      }
+    }
+  }
+
   async function handleSaveAlertingSettings(nextSettings) {
     alertingSaving = true
     alertingError = null
@@ -902,6 +940,9 @@
 
     if (activeWorkspace === 'ingest') {
       void ensureIngestionWorkspaceLoaded()
+      if (!ingestStorage && !ingestStorageLoading) {
+        void loadIngestStorage()
+      }
       return
     }
 
@@ -949,6 +990,8 @@
         await Promise.all([loadDomains(), loadOverview()])
         if (activeWorkspace === 'domain' && selectedDomain) {
           await loadDomainData(selectedDomain)
+        } else if (activeWorkspace === 'ingest') {
+          await loadIngestStorage({ background: true, force: true })
         }
       }
 
@@ -1252,11 +1295,15 @@
             ingestRuns={ingestRuns}
             lastCompletedIngest={lastCompletedIngest}
             {ingestRunning}
+            ingestStorage={ingestStorage}
+            ingestStorageLoading={ingestStorageLoading}
+            ingestStorageError={ingestStorageError}
             {stopRequested}
             {stopBusy}
             syncButtonLabel={formatSyncButtonLabel()}
             onStartIngest={handleIngest}
             onStopIngest={handleStopIngest}
+            onRefreshStorage={() => loadIngestStorage({ force: true })}
           />
         {:else}
           <div class="workspace-loading">Loading ingest workspace...</div>

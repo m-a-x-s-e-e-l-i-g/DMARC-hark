@@ -62,6 +62,17 @@ export const resetDatabase = () =>
 export const getIngestStatus = () =>
   request('/ingest/status')
 
+export const getIngestStorage = ({ refresh = false } = {}) => {
+  const params = new URLSearchParams()
+
+  if (refresh) {
+    params.set('refresh', '1')
+  }
+
+  const query = params.toString()
+  return request(`/ingest/storage${query ? `?${query}` : ''}`)
+}
+
 export const getIngestLogs = ({ runId, sinceId, limit } = {}) => {
   const params = new URLSearchParams()
 

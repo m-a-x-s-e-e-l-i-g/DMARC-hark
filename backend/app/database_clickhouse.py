@@ -530,6 +530,19 @@ def get_domain_source_signatures(conn, lookback_days=365):
     )
 
 
+def get_database_size_bytes(conn):
+    db_name = _settings()["database"]
+    row = _query_one_raw(
+        conn,
+        f"""
+        SELECT toInt64(coalesce(sumIf(bytes_on_disk, active), 0)) AS total_bytes
+        FROM system.parts
+        WHERE database = {_quote(db_name)}
+        """
+    )
+    return _to_int(row.get("total_bytes") if row else 0, default=0) or 0
+
+
 def get_all_domains(conn):
     return _query_rows(
         conn,

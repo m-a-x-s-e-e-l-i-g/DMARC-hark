@@ -1,6 +1,8 @@
 import os
 import ipaddress
+import imaplib
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -19,6 +21,7 @@ from app.database import (
     upsert_alerting_settings,
     get_domain_daily_metrics,
     get_domain_source_signatures,
+    get_database_size_bytes,
     get_overview_rows,
     get_domain_failures,
     get_ip_geo_cache,
@@ -54,6 +57,13 @@ def _allow_database_reset():
 _GEO_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=_geo_lookup_workers())
 _GEO_LOOKUP_PENDING = set()
 _GEO_LOOKUP_PENDING_LOCK = threading.Lock()
+_INGEST_STORAGE_CACHE = {
+    "expires_at": 0.0,
+    "payload": None,
+}
+_INGEST_STORAGE_CACHE_LOCK = threading.Lock()
+_INGEST_STORAGE_CACHE_TTL_SECONDS = 180
+_RFC822_SIZE_PATTERN = re.compile(rb"RFC822\.SIZE\s+(\d+)")
 
 
 def api_route(path, **options):
@@ -538,6 +548,147 @@ def _reconcile_stale_running_run(conn, live_worker=None):
 
 def _sse_encode(event_name, payload):
     return f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+def _imap_message_count(select_data):
+    if not select_data:
+        return 0
+
+    raw_value = select_data[0]
+    if raw_value in (None, b""):
+        return 0
+
+    if isinstance(raw_value, bytes):
+        raw_value = raw_value.decode("utf-8", errors="replace")
+
+    for token in str(raw_value).strip().split():
+        if token.isdigit():
+            return int(token)
+
+    return 0
+
+
+def _human_readable_bytes(size_bytes):
+    size = float(size_bytes or 0)
+    units = ["B", "KB", "MB", "GB", "TB", "PB"]
+    unit_index = 0
+
+    while size >= 1024 and unit_index < len(units) - 1:
+        size /= 1024.0
+        unit_index += 1
+
+    if unit_index == 0:
+        return f"{int(size)} {units[unit_index]}"
+
+    return f"{size:.1f} {units[unit_index]}"
+
+
+def _imap_inbox_size_snapshot():
+    host = os.environ.get("IMAP_HOST")
+    user = os.environ.get("IMAP_USER")
+    password = os.environ.get("IMAP_PASS")
+    folder = os.environ.get("IMAP_FOLDER", "INBOX")
+
+    if not host or not user or not password:
+        return {
+            "bytes": None,
+            "message_count": None,
+            "folder": folder,
+            "error": "IMAP credentials are not configured",
+        }
+
+    try:
+        port = int(os.environ.get("IMAP_PORT", "993"))
+    except ValueError:
+        port = 993
+
+    raw_batch_size = os.environ.get("IMAP_SIZE_FETCH_BATCH_SIZE", "500")
+    try:
+        batch_size = max(100, min(int(raw_batch_size), 2000))
+    except (TypeError, ValueError):
+        batch_size = 500
+
+    mail = None
+    try:
+        mail = imaplib.IMAP4_SSL(host, port, timeout=12)
+        mail.login(user, password)
+        status, select_data = mail.select(folder, readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Unable to select mailbox folder '{folder}'")
+
+        message_count = _imap_message_count(select_data)
+        if message_count <= 0:
+            return {
+                "bytes": 0,
+                "message_count": message_count,
+                "folder": folder,
+                "error": None,
+            }
+
+        total_bytes = 0
+        for start in range(1, message_count + 1, batch_size):
+            end = min(start + batch_size - 1, message_count)
+            sequence = f"{start}:{end}"
+            fetch_status, fetch_data = mail.fetch(sequence, "(RFC822.SIZE)")
+            if fetch_status != "OK":
+                raise RuntimeError("Unable to fetch message sizes from mailbox")
+
+            for item in fetch_data or []:
+                raw_line = None
+
+                if isinstance(item, tuple):
+                    raw_line = item[0]
+                elif isinstance(item, bytes):
+                    raw_line = item
+                elif isinstance(item, str):
+                    raw_line = item.encode("utf-8", errors="ignore")
+
+                if not raw_line:
+                    continue
+
+                for match in _RFC822_SIZE_PATTERN.finditer(raw_line):
+                    total_bytes += int(match.group(1))
+
+        return {
+            "bytes": total_bytes,
+            "message_count": message_count,
+            "folder": folder,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "bytes": None,
+            "message_count": None,
+            "folder": folder,
+            "error": str(exc),
+        }
+    finally:
+        if mail is not None:
+            try:
+                mail.close()
+            except Exception:
+                pass
+            try:
+                mail.logout()
+            except Exception:
+                pass
+
+
+def _build_ingest_storage_payload(conn):
+    db_size_bytes = get_database_size_bytes(conn)
+    inbox_snapshot = _imap_inbox_size_snapshot()
+    inbox_size_bytes = inbox_snapshot.get("bytes")
+
+    return {
+        "database_size_bytes": db_size_bytes,
+        "database_size_human": _human_readable_bytes(db_size_bytes),
+        "inbox_size_bytes": inbox_size_bytes,
+        "inbox_size_human": _human_readable_bytes(inbox_size_bytes) if inbox_size_bytes is not None else None,
+        "inbox_message_count": inbox_snapshot.get("message_count"),
+        "inbox_folder": inbox_snapshot.get("folder"),
+        "inbox_error": inbox_snapshot.get("error"),
+        "calculated_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def _load_known_source_networks():
@@ -1153,6 +1304,38 @@ def ingest_status():
         })
     finally:
         conn.close()
+
+
+@api_route("/ingest/storage", methods=["GET"])
+def ingest_storage():
+    refresh_requested = (request.args.get("refresh", default="0", type=str) or "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    now = time.time()
+
+    with _INGEST_STORAGE_CACHE_LOCK:
+        cached_payload = _INGEST_STORAGE_CACHE.get("payload")
+        expires_at = _INGEST_STORAGE_CACHE.get("expires_at", 0.0)
+        if not refresh_requested and cached_payload and now < expires_at:
+            return jsonify({
+                **cached_payload,
+                "cached": True,
+            })
+
+    conn = _db()
+    try:
+        payload = _build_ingest_storage_payload(conn)
+    finally:
+        conn.close()
+
+    with _INGEST_STORAGE_CACHE_LOCK:
+        _INGEST_STORAGE_CACHE["payload"] = payload
+        _INGEST_STORAGE_CACHE["expires_at"] = time.time() + _INGEST_STORAGE_CACHE_TTL_SECONDS
+
+    return jsonify({
+        **payload,
+        "cached": False,
+    })
 
 
 @api_route("/ingest/stream", methods=["GET"])

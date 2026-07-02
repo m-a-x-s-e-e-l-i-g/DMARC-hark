@@ -63,6 +63,10 @@ def get_domain_source_signatures(conn, lookback_days=365):
     return _module_for_connection(conn).get_domain_source_signatures(conn, lookback_days=lookback_days)
 
 
+def get_database_size_bytes(conn):
+    return _module_for_connection(conn).get_database_size_bytes(conn)
+
+
 def get_overview_rows(conn):
     return _module_for_connection(conn).get_overview_rows(conn)
 
