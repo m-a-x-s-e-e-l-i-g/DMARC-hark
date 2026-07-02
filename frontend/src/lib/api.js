@@ -25,6 +25,31 @@ export const getDomainFailures = (domain) =>
 export const getDomainTrend = (domain) =>
   request(`/domain/${encodeURIComponent(domain)}/trend`)
 
+export const getAlertingSettings = () =>
+  request('/alerting/settings')
+
+export const saveAlertingSettings = (settings) =>
+  request('/alerting/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings ?? {})
+  })
+
+export const getAlertingInsights = ({ domain, lookbackDays } = {}) => {
+  const params = new URLSearchParams()
+
+  if (domain) {
+    params.set('domain', String(domain))
+  }
+
+  if (Number.isInteger(lookbackDays)) {
+    params.set('lookback_days', String(lookbackDays))
+  }
+
+  const query = params.toString()
+  return request(`/alerting/insights${query ? `?${query}` : ''}`)
+}
+
 export const triggerIngest = () =>
   request('/ingest', { method: 'POST' })
 

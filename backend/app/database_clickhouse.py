@@ -1,5 +1,6 @@
 import os
 import re
+import json
 from datetime import datetime, timezone
 
 try:
@@ -239,6 +240,23 @@ def _create_tables(client):
         """
     )
 
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS alerting_settings (
+            id UInt8,
+            enabled UInt8,
+            recipients_json String,
+            min_anomaly_score Float64,
+            min_incident_probability Float64,
+            send_frequency String,
+            send_on_new_risky_source UInt8,
+            send_on_policy_advice UInt8,
+            updated_at DateTime DEFAULT now()
+        ) ENGINE = ReplacingMergeTree(updated_at)
+        ORDER BY (id)
+        """
+    )
+
 
 def _ingest_runs_snapshot_query():
     return """
@@ -370,6 +388,145 @@ def insert_record(conn, data):
             "override_reason_type",
             "override_reason_comment",
         ],
+    )
+
+
+def get_alerting_settings(conn):
+    row = _query_one(
+        conn,
+        """
+        SELECT
+            enabled,
+            recipients_json,
+            min_anomaly_score,
+            min_incident_probability,
+            send_frequency,
+            send_on_new_risky_source,
+            send_on_policy_advice,
+            updated_at
+        FROM alerting_settings
+        ORDER BY updated_at DESC
+        LIMIT 1
+        """
+    )
+    if not row:
+        return {}
+
+    recipients = []
+    raw_recipients = row.get("recipients_json") or "[]"
+    try:
+        parsed = json.loads(raw_recipients)
+        if isinstance(parsed, list):
+            recipients = [str(value).strip() for value in parsed if str(value).strip()]
+    except json.JSONDecodeError:
+        recipients = []
+
+    return {
+        "enabled": bool(_to_int(row.get("enabled"), default=0)),
+        "recipients": recipients,
+        "min_anomaly_score": float(row.get("min_anomaly_score") or 60.0),
+        "min_incident_probability": float(row.get("min_incident_probability") or 0.65),
+        "send_frequency": row.get("send_frequency") or "daily",
+        "send_on_new_risky_source": bool(_to_int(row.get("send_on_new_risky_source"), default=1)),
+        "send_on_policy_advice": bool(_to_int(row.get("send_on_policy_advice"), default=1)),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+def upsert_alerting_settings(conn, data):
+    recipients = data.get("recipients") if isinstance(data.get("recipients"), list) else []
+    recipients_clean = [str(value).strip() for value in recipients if str(value).strip()]
+
+    conn.client.insert(
+        "alerting_settings",
+        [[
+            1,
+            1 if data.get("enabled", False) else 0,
+            json.dumps(recipients_clean, separators=(",", ":")),
+            float(data.get("min_anomaly_score", 60.0)),
+            float(data.get("min_incident_probability", 0.65)),
+            str(data.get("send_frequency", "daily")),
+            1 if data.get("send_on_new_risky_source", True) else 0,
+            1 if data.get("send_on_policy_advice", True) else 0,
+            _utc_now(),
+        ]],
+        column_names=[
+            "id",
+            "enabled",
+            "recipients_json",
+            "min_anomaly_score",
+            "min_incident_probability",
+            "send_frequency",
+            "send_on_new_risky_source",
+            "send_on_policy_advice",
+            "updated_at",
+        ],
+    )
+
+    return get_alerting_settings(conn)
+
+
+def get_domain_daily_metrics(conn, lookback_days=120):
+    safe_days = max(14, min(_to_int(lookback_days, default=120), 1825))
+    return _query_rows(
+        conn,
+        f"""
+        SELECT
+            r.policy_domain AS domain,
+            formatDateTime(toDateTime(ifNull(r.date_begin, 0)), '%Y-%m-%d') AS date,
+            sum(ifNull(rc.count, 0)) AS total_count,
+            sum(if(rc.dkim_alignment = 'pass' OR rc.spf_alignment = 'pass', ifNull(rc.count, 0), 0)) AS pass_count,
+            sum(
+                if(
+                    ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                    AND ifNull(rc.spf_alignment, 'fail') != 'pass',
+                    ifNull(rc.count, 0),
+                    0
+                )
+            ) AS fail_count,
+            uniqExactIf(
+                coalesce(nullIf(rc.source_ip, ''), '__unknown__'),
+                isNotNull(rc.id)
+                AND ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                AND ifNull(rc.spf_alignment, 'fail') != 'pass'
+            ) AS failing_source_count,
+            argMax(r.policy_p, tuple(ifNull(r.date_end, 0), r.id)) AS policy_p
+        FROM reports r
+        LEFT JOIN records rc ON rc.report_id = r.id
+        WHERE toDateTime(ifNull(r.date_begin, 0)) >= now() - INTERVAL {safe_days} DAY
+        GROUP BY r.policy_domain, date
+        ORDER BY r.policy_domain, date
+        """
+    )
+
+
+def get_domain_source_signatures(conn, lookback_days=365):
+    safe_days = max(30, min(_to_int(lookback_days, default=365), 3650))
+    return _query_rows(
+        conn,
+        f"""
+        SELECT
+            r.policy_domain AS domain,
+            coalesce(nullIf(rc.source_ip, ''), '__unknown__') AS source_ip,
+            coalesce(nullIf(rc.header_from, ''), '__unknown__') AS header_from,
+            formatDateTime(min(toDateTime(ifNull(r.date_begin, 0))), '%Y-%m-%d') AS first_seen,
+            formatDateTime(max(toDateTime(ifNull(r.date_begin, 0))), '%Y-%m-%d') AS last_seen,
+            sum(ifNull(rc.count, 0)) AS total_count,
+            sum(
+                if(
+                    ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                    AND ifNull(rc.spf_alignment, 'fail') != 'pass',
+                    ifNull(rc.count, 0),
+                    0
+                )
+            ) AS fail_count
+        FROM records rc
+        INNER JOIN reports r ON r.id = rc.report_id
+        WHERE toDateTime(ifNull(r.date_begin, 0)) >= now() - INTERVAL {safe_days} DAY
+        GROUP BY domain, source_ip, header_from
+        HAVING total_count > 0
+        ORDER BY domain ASC, fail_count DESC, total_count DESC
+        """
     )
 
 
@@ -619,7 +776,7 @@ def upsert_ip_geo_cache(conn, source_ip, geo):
 
 
 def reset_database(conn):
-    for table_name in ("records", "reports", "ingest_runs", "ingest_events", "ip_geo_cache"):
+    for table_name in ("records", "reports", "ingest_runs", "ingest_events", "ip_geo_cache", "alerting_settings"):
         conn.client.command(f"TRUNCATE TABLE {table_name}")
 
 

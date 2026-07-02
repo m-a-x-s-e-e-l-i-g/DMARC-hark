@@ -47,6 +47,22 @@ def get_all_domains(conn):
     return _module_for_connection(conn).get_all_domains(conn)
 
 
+def get_alerting_settings(conn):
+    return _module_for_connection(conn).get_alerting_settings(conn)
+
+
+def upsert_alerting_settings(conn, data):
+    return _module_for_connection(conn).upsert_alerting_settings(conn, data)
+
+
+def get_domain_daily_metrics(conn, lookback_days=120):
+    return _module_for_connection(conn).get_domain_daily_metrics(conn, lookback_days=lookback_days)
+
+
+def get_domain_source_signatures(conn, lookback_days=365):
+    return _module_for_connection(conn).get_domain_source_signatures(conn, lookback_days=lookback_days)
+
+
 def get_overview_rows(conn):
     return _module_for_connection(conn).get_overview_rows(conn)
 

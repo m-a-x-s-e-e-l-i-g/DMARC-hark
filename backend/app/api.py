@@ -3,6 +3,7 @@ import ipaddress
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
@@ -14,6 +15,10 @@ from app.database import (
     create_ingest_run,
     get_db,
     get_all_domains,
+    get_alerting_settings,
+    upsert_alerting_settings,
+    get_domain_daily_metrics,
+    get_domain_source_signatures,
     get_overview_rows,
     get_domain_failures,
     get_ip_geo_cache,
@@ -79,6 +84,430 @@ def _classify_domain_health(total_count, fail_rate, fail_count, failing_source_c
         return "watch"
 
     return "healthy"
+
+
+def _default_alerting_settings():
+    return {
+        "enabled": False,
+        "recipients": [],
+        "min_anomaly_score": 60.0,
+        "min_incident_probability": 0.65,
+        "send_frequency": "daily",
+        "send_on_new_risky_source": True,
+        "send_on_policy_advice": True,
+        "updated_at": None,
+    }
+
+
+def _coerce_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return default
+
+
+def _coerce_float(value, default):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _clamp(value, minimum, maximum):
+    return max(minimum, min(maximum, value))
+
+
+def _normalize_recipients(value):
+    if isinstance(value, list):
+        candidates = value
+    elif isinstance(value, str):
+        candidates = value.replace("\n", ",").replace(";", ",").split(",")
+    else:
+        candidates = []
+
+    recipients = []
+    for candidate in candidates:
+        email = str(candidate).strip()
+        if not email or "@" not in email:
+            continue
+        recipients.append(email)
+
+    return sorted(set(recipients))
+
+
+def _normalize_alerting_settings_payload(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    defaults = _default_alerting_settings()
+    frequency = str(payload.get("send_frequency", defaults["send_frequency"]))
+    frequency = frequency.strip().lower()
+    if frequency not in {"realtime", "hourly", "daily"}:
+        frequency = defaults["send_frequency"]
+
+    return {
+        "enabled": _coerce_bool(payload.get("enabled"), defaults["enabled"]),
+        "recipients": _normalize_recipients(payload.get("recipients", defaults["recipients"])),
+        "min_anomaly_score": _clamp(_coerce_float(payload.get("min_anomaly_score"), defaults["min_anomaly_score"]), 0.0, 100.0),
+        "min_incident_probability": _clamp(_coerce_float(payload.get("min_incident_probability"), defaults["min_incident_probability"]), 0.0, 1.0),
+        "send_frequency": frequency,
+        "send_on_new_risky_source": _coerce_bool(payload.get("send_on_new_risky_source"), defaults["send_on_new_risky_source"]),
+        "send_on_policy_advice": _coerce_bool(payload.get("send_on_policy_advice"), defaults["send_on_policy_advice"]),
+    }
+
+
+def _parse_day(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    try:
+        return datetime.strptime(text[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _mean(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def _safe_round(value, digits=2):
+    return round(float(value or 0.0), digits)
+
+
+def _policy_name(value):
+    text = str(value or "none").strip().lower()
+    return text if text else "none"
+
+
+def _build_incident_explainer(domain, anomaly_level, reasons, recent_fail_rate, baseline_fail_rate, risky_sources):
+    if anomaly_level == "critical":
+        headline = f"{domain} is critical because risk indicators spiked quickly."
+    elif anomaly_level == "watch":
+        headline = f"{domain} moved to watch due to early warning signals in DMARC behavior."
+    else:
+        headline = f"{domain} remains healthy with no high-confidence anomaly detected."
+
+    detail = []
+    if baseline_fail_rate > 0 or recent_fail_rate > 0:
+        detail.append(
+            f"Fail rate changed from {_safe_round(baseline_fail_rate)}% baseline to {_safe_round(recent_fail_rate)}% recently."
+        )
+
+    if risky_sources > 0:
+        detail.append(f"Detected {risky_sources} newly seen risky source signature(s) in the last 14 days.")
+
+    if reasons:
+        detail.append(reasons[0])
+
+    return " ".join([headline] + detail)
+
+
+def _build_alerting_insights_payload(overview_rows, daily_rows, source_rows, domain_filter=None):
+    overview_by_domain = {}
+    for row in overview_rows:
+        domain = row.get("domain")
+        if domain:
+            overview_by_domain[domain] = row
+
+    metrics_by_domain = {}
+    for row in daily_rows:
+        domain = row.get("domain")
+        day = _parse_day(row.get("date"))
+        if not domain or day is None:
+            continue
+
+        total_count = float(row.get("total_count") or 0)
+        pass_count = float(row.get("pass_count") or 0)
+        fail_count = float(row.get("fail_count") or 0)
+        fail_rate = (fail_count / total_count * 100.0) if total_count > 0 else 0.0
+        pass_rate = (pass_count / total_count * 100.0) if total_count > 0 else 0.0
+
+        metrics_by_domain.setdefault(domain, []).append({
+            "date": day,
+            "total_count": total_count,
+            "pass_count": pass_count,
+            "fail_count": fail_count,
+            "fail_rate": fail_rate,
+            "pass_rate": pass_rate,
+            "failing_source_count": float(row.get("failing_source_count") or 0),
+            "policy_p": _policy_name(row.get("policy_p")),
+        })
+
+    for entries in metrics_by_domain.values():
+        entries.sort(key=lambda item: item["date"])
+
+    sources_by_domain = {}
+    for row in source_rows:
+        domain = row.get("domain")
+        if not domain:
+            continue
+
+        total_count = float(row.get("total_count") or 0)
+        fail_count = float(row.get("fail_count") or 0)
+        if total_count <= 0:
+            continue
+
+        fail_rate = (fail_count / total_count * 100.0) if total_count > 0 else 0.0
+        risk_score = min(
+            100.0,
+            (fail_rate * 0.7) + min(25.0, fail_count / 3.0) + min(15.0, total_count / 30.0),
+        )
+
+        sources_by_domain.setdefault(domain, []).append({
+            "source_ip": row.get("source_ip"),
+            "header_from": row.get("header_from"),
+            "first_seen": row.get("first_seen"),
+            "first_seen_date": _parse_day(row.get("first_seen")),
+            "last_seen": row.get("last_seen"),
+            "fail_count": _safe_round(fail_count, 0),
+            "total_count": _safe_round(total_count, 0),
+            "fail_rate": _safe_round(fail_rate),
+            "risk_score": _safe_round(risk_score),
+        })
+
+    for domain, entries in sources_by_domain.items():
+        entries.sort(key=lambda item: (-item["risk_score"], -item["fail_count"], -(item["total_count"] or 0)))
+        sources_by_domain[domain] = entries
+
+    all_domains = sorted(set(overview_by_domain) | set(metrics_by_domain) | set(sources_by_domain))
+    if domain_filter:
+        all_domains = [domain for domain in all_domains if domain == domain_filter]
+
+    today = datetime.now(timezone.utc).date()
+    recent_cutoff = today - timedelta(days=7)
+    baseline_cutoff = today - timedelta(days=35)
+    new_source_cutoff = today - timedelta(days=14)
+
+    domains_payload = []
+    critical_count = 0
+    watch_count = 0
+    risky_source_total = 0
+
+    for domain in all_domains:
+        history = list(metrics_by_domain.get(domain, []))
+        overview_row = overview_by_domain.get(domain, {})
+
+        if not history and overview_row:
+            total_count = float(overview_row.get("total_count") or 0)
+            fail_count = float(overview_row.get("fail_count") or 0)
+            pass_count = float(overview_row.get("pass_count") or max(total_count - fail_count, 0))
+            history = [{
+                "date": today,
+                "total_count": total_count,
+                "pass_count": pass_count,
+                "fail_count": fail_count,
+                "fail_rate": (fail_count / total_count * 100.0) if total_count > 0 else 0.0,
+                "pass_rate": (pass_count / total_count * 100.0) if total_count > 0 else 0.0,
+                "failing_source_count": float(overview_row.get("failing_source_count") or 0),
+                "policy_p": _policy_name((overview_row.get("policy") or {}).get("policy_p")),
+            }]
+
+        recent = [item for item in history if item["date"] >= recent_cutoff]
+        baseline = [item for item in history if baseline_cutoff <= item["date"] < recent_cutoff]
+
+        if not baseline and len(history) > len(recent):
+            baseline = history[: max(1, len(history) - len(recent))]
+        if not recent:
+            recent = history[-7:] if history else []
+
+        baseline_fail_rate = _mean([item["fail_rate"] for item in baseline])
+        recent_fail_rate = _mean([item["fail_rate"] for item in recent])
+        baseline_pass_rate = _mean([item["pass_rate"] for item in baseline])
+        recent_pass_rate = _mean([item["pass_rate"] for item in recent])
+        baseline_volume = _mean([item["total_count"] for item in baseline])
+        recent_volume = _mean([item["total_count"] for item in recent])
+        baseline_failing_sources = _mean([item["failing_source_count"] for item in baseline])
+        recent_failing_sources = _mean([item["failing_source_count"] for item in recent])
+
+        latest_policy = _policy_name(
+            history[-1]["policy_p"] if history else (overview_row.get("policy") or {}).get("policy_p")
+        )
+        baseline_policy = _policy_name(baseline[-1]["policy_p"] if baseline else latest_policy)
+        policy_changed = bool(baseline and latest_policy != baseline_policy)
+
+        anomaly_score = 0.0
+        anomaly_reasons = []
+
+        fail_delta = recent_fail_rate - baseline_fail_rate
+        if fail_delta >= 4.0:
+            points = min(34.0, fail_delta * 2.4)
+            anomaly_score += points
+            anomaly_reasons.append(
+                f"Fail rate increased by {_safe_round(fail_delta)} points versus baseline."
+            )
+
+        volume_ratio = (recent_volume / baseline_volume) if baseline_volume > 0 else (2.0 if recent_volume > 0 else 1.0)
+        if volume_ratio >= 1.8 and (recent_volume - baseline_volume) >= 20:
+            points = min(20.0, (volume_ratio - 1.0) * 16.0)
+            anomaly_score += points
+            anomaly_reasons.append(
+                f"Message volume spiked to {_safe_round(volume_ratio, 2)}x baseline."
+            )
+
+        if baseline_volume > 0 and volume_ratio <= 0.45 and (baseline_volume - recent_volume) >= 30:
+            anomaly_score += 8.0
+            anomaly_reasons.append("Message volume dropped sharply versus baseline.")
+
+        failing_source_delta = recent_failing_sources - baseline_failing_sources
+        if failing_source_delta >= 1.0:
+            points = min(18.0, failing_source_delta * 5.5)
+            anomaly_score += points
+            anomaly_reasons.append(
+                f"Failing source count increased by {_safe_round(failing_source_delta)}."
+            )
+
+        pass_drop = baseline_pass_rate - recent_pass_rate
+        if pass_drop >= 5.0:
+            points = min(16.0, pass_drop * 1.2)
+            anomaly_score += points
+            anomaly_reasons.append(
+                f"Pass rate dropped by {_safe_round(pass_drop)} points from baseline."
+            )
+
+        if policy_changed:
+            anomaly_score += 12.0
+            anomaly_reasons.append(
+                f"Policy changed from {baseline_policy} to {latest_policy} recently."
+            )
+
+        candidate_sources = sources_by_domain.get(domain, [])
+        new_risky_sources = [
+            source for source in candidate_sources
+            if source["first_seen_date"] is not None
+            and source["first_seen_date"] >= new_source_cutoff
+            and (source["fail_rate"] >= 35.0 or source["fail_count"] >= 10)
+        ]
+
+        if new_risky_sources:
+            anomaly_score += min(20.0, 5.0 * len(new_risky_sources))
+            anomaly_reasons.append(
+                f"{len(new_risky_sources)} new risky source signature(s) detected."
+            )
+
+        anomaly_score = _clamp(anomaly_score, 0.0, 100.0)
+
+        if anomaly_score >= 70.0:
+            anomaly_level = "critical"
+            critical_count += 1
+        elif anomaly_score >= 40.0:
+            anomaly_level = "watch"
+            watch_count += 1
+        else:
+            anomaly_level = "healthy"
+
+        current_policy = latest_policy
+        policy_recommendation = "Keep current DMARC policy."
+        policy_reason = "Current health and trend indicators do not justify a policy change yet."
+        advisor_confidence = 0.55
+
+        if anomaly_level in {"watch", "critical"}:
+            policy_recommendation = "Hold policy changes until anomaly indicators stabilize."
+            policy_reason = "Operational volatility is elevated; prioritize investigation before tightening policy."
+            advisor_confidence = 0.78 if anomaly_level == "critical" else 0.66
+        else:
+            if current_policy in {"none", ""} and recent_volume >= 100 and recent_fail_rate <= 2.0 and recent_failing_sources <= 1.0:
+                policy_recommendation = "Consider moving to quarantine with a 25-50% rollout."
+                policy_reason = "Sustained alignment health suggests the domain is ready for stronger enforcement."
+                advisor_confidence = _clamp(0.7 + max(0.0, 2.0 - recent_fail_rate) / 10.0, 0.7, 0.92)
+            elif current_policy == "quarantine" and recent_volume >= 100 and recent_fail_rate <= 1.0 and recent_failing_sources <= 0.5:
+                policy_recommendation = "Consider moving to reject."
+                policy_reason = "Quarantine performance is consistently strong with low residual failure risk."
+                advisor_confidence = _clamp(0.72 + max(0.0, 1.0 - recent_fail_rate) / 8.0, 0.72, 0.94)
+
+        slope_window = history[-14:] if len(history) >= 14 else history
+        if len(slope_window) >= 2:
+            slope_fail = (slope_window[-1]["fail_count"] - slope_window[0]["fail_count"]) / (len(slope_window) - 1)
+            slope_total = (slope_window[-1]["total_count"] - slope_window[0]["total_count"]) / (len(slope_window) - 1)
+            fail_start = slope_window[-1]["fail_count"]
+            total_start = max(1.0, slope_window[-1]["total_count"])
+        else:
+            fail_start = recent[-1]["fail_count"] if recent else 0.0
+            total_start = max(1.0, recent[-1]["total_count"] if recent else 1.0)
+            slope_fail = 0.0
+            slope_total = 0.0
+
+        predicted_fail_count = 0.0
+        predicted_total_count = 0.0
+        for day_index in range(1, 8):
+            predicted_fail_count += max(0.0, fail_start + slope_fail * day_index)
+            predicted_total_count += max(1.0, total_start + slope_total * day_index)
+
+        predicted_fail_rate = (predicted_fail_count / predicted_total_count * 100.0) if predicted_total_count > 0 else 0.0
+        incident_probability = _clamp(
+            0.08 + (anomaly_score / 125.0) + max(0.0, predicted_fail_rate - 5.0) / 125.0 + (0.12 if new_risky_sources else 0.0),
+            0.03,
+            0.98,
+        )
+
+        new_risky_sources = new_risky_sources[:6]
+        for source in new_risky_sources:
+            source.pop("first_seen_date", None)
+
+        risky_source_total += len(new_risky_sources)
+
+        domains_payload.append({
+            "domain": domain,
+            "anomaly": {
+                "score": _safe_round(anomaly_score),
+                "level": anomaly_level,
+                "reasons": anomaly_reasons or ["No significant anomaly signals detected in the selected lookback window."],
+                "metrics": {
+                    "recent_fail_rate": _safe_round(recent_fail_rate),
+                    "baseline_fail_rate": _safe_round(baseline_fail_rate),
+                    "recent_pass_rate": _safe_round(recent_pass_rate),
+                    "baseline_pass_rate": _safe_round(baseline_pass_rate),
+                    "recent_volume": _safe_round(recent_volume, 0),
+                    "baseline_volume": _safe_round(baseline_volume, 0),
+                    "recent_failing_sources": _safe_round(recent_failing_sources),
+                    "baseline_failing_sources": _safe_round(baseline_failing_sources),
+                    "policy_changed": policy_changed,
+                },
+            },
+            "new_risky_sources": new_risky_sources,
+            "policy_advisor": {
+                "current_policy": current_policy,
+                "recommendation": policy_recommendation,
+                "reason": policy_reason,
+                "confidence": _safe_round(advisor_confidence, 3),
+            },
+            "forecast": {
+                "predicted_fail_count_next_week": _safe_round(predicted_fail_count, 0),
+                "predicted_fail_rate_next_week": _safe_round(predicted_fail_rate),
+                "incident_probability": _safe_round(incident_probability, 3),
+            },
+            "incident_explainer": _build_incident_explainer(
+                domain,
+                anomaly_level,
+                anomaly_reasons,
+                recent_fail_rate,
+                baseline_fail_rate,
+                len(new_risky_sources),
+            ),
+        })
+
+    domains_payload.sort(
+        key=lambda row: (
+            {"critical": 0, "watch": 1, "healthy": 2}.get(row["anomaly"]["level"], 99),
+            -(row["anomaly"]["score"] or 0),
+            row["domain"],
+        )
+    )
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "summary": {
+            "domains_analyzed": len(domains_payload),
+            "critical_anomalies": critical_count,
+            "watch_anomalies": watch_count,
+            "new_risky_sources": risky_source_total,
+        },
+        "domains": domains_payload,
+    }
 
 
 def _reconcile_stale_running_run(conn, live_worker=None):
@@ -493,6 +922,66 @@ def domain_trend(domain):
     conn = _db()
     try:
         return jsonify(get_failure_trend(conn, domain))
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/settings", methods=["GET"])
+def alerting_settings_get():
+    conn = _db()
+    try:
+        defaults = _default_alerting_settings()
+        stored = get_alerting_settings(conn)
+        merged = {
+            **defaults,
+            **stored,
+            "recipients": _normalize_recipients((stored or {}).get("recipients", defaults["recipients"])),
+        }
+        return jsonify(merged)
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/settings", methods=["POST"])
+def alerting_settings_save():
+    conn = _db()
+    try:
+        payload = request.get_json(silent=True) or {}
+        normalized = _normalize_alerting_settings_payload(payload)
+        saved = upsert_alerting_settings(conn, normalized)
+        defaults = _default_alerting_settings()
+
+        return jsonify({
+            "saved": True,
+            "settings": {
+                **defaults,
+                **saved,
+                "recipients": _normalize_recipients((saved or {}).get("recipients", defaults["recipients"])),
+            },
+        })
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/insights", methods=["GET"])
+def alerting_insights():
+    conn = _db()
+    try:
+        domain = (request.args.get("domain", default="", type=str) or "").strip()
+        lookback_days = request.args.get("lookback_days", default=120, type=int)
+
+        daily_rows = get_domain_daily_metrics(conn, lookback_days=lookback_days)
+        source_rows = get_domain_source_signatures(conn, lookback_days=max(lookback_days, 180))
+        overview_rows = get_overview_rows(conn)
+
+        payload = _build_alerting_insights_payload(
+            overview_rows=overview_rows,
+            daily_rows=daily_rows,
+            source_rows=source_rows,
+            domain_filter=domain or None,
+        )
+
+        return jsonify(payload)
     finally:
         conn.close()
 

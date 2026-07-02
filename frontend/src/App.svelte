@@ -7,6 +7,9 @@
     getDomainSources,
     getDomainFailures,
     getDomainTrend,
+    getAlertingSettings,
+    saveAlertingSettings,
+    getAlertingInsights,
     getIngestStatus,
     triggerIngest,
     stopIngest,
@@ -44,6 +47,13 @@
       short: 'Sync controls and run history',
       heading: 'Operate mailbox sync safely',
       description: 'Run, stop, and review ingestion jobs without mixing operational controls into analysis workflows.'
+    },
+    {
+      id: 'alerting',
+      label: 'Alerting',
+      short: 'Email triggers and AI insights',
+      heading: 'Configure anomaly alerts and triage insights',
+      description: 'Set email thresholds and review explainable AI-style insights for anomalies, risky sources, policy readiness, and incident risk.'
     }
   ]
   const DEFAULT_WORKSPACE = 'overview'
@@ -56,6 +66,12 @@
   let sources = $state([])
   let failures = $state([])
   let trend = $state([])
+  let alertingSettings = $state(null)
+  let alertingInsights = $state(null)
+  let alertingLoading = $state(false)
+  let alertingSaving = $state(false)
+  let alertingError = $state(null)
+  let alertingInitialized = false
   let activeWorkspace = $state(DEFAULT_WORKSPACE)
   let loading = $state(false)
   let error = $state(null)
@@ -86,8 +102,10 @@
   let urlSyncReady = false
   let DomainInvestigationWorkspace = $state(null)
   let IngestionOperationsWorkspace = $state(null)
+  let AlertingWorkspace = $state(null)
   let domainWorkspaceLoadPromise = null
   let ingestionWorkspaceLoadPromise = null
+  let alertingWorkspaceLoadPromise = null
   let workspacePreloadTimer = null
   let workspacePreloadIdleCallback = null
 
@@ -133,6 +151,25 @@
     return ingestionWorkspaceLoadPromise
   }
 
+  async function ensureAlertingWorkspaceLoaded() {
+    if (AlertingWorkspace) {
+      return AlertingWorkspace
+    }
+
+    if (!alertingWorkspaceLoadPromise) {
+      alertingWorkspaceLoadPromise = import('./lib/workspaces/AlertingWorkspace.svelte')
+        .then((module) => {
+          AlertingWorkspace = module.default
+          return AlertingWorkspace
+        })
+        .finally(() => {
+          alertingWorkspaceLoadPromise = null
+        })
+    }
+
+    return alertingWorkspaceLoadPromise
+  }
+
   function scheduleWorkspacePreload() {
     if (typeof window === 'undefined') {
       return
@@ -143,6 +180,7 @@
       workspacePreloadIdleCallback = null
       void ensureDomainWorkspaceLoaded()
       void ensureIngestionWorkspaceLoaded()
+      void ensureAlertingWorkspaceLoaded()
     }
 
     if (typeof window.requestIdleCallback === 'function') {
@@ -266,6 +304,8 @@
         void ensureDomainWorkspaceLoaded()
       } else if (activeWorkspace === 'ingest') {
         void ensureIngestionWorkspaceLoaded()
+      } else if (activeWorkspace === 'alerting') {
+        void ensureAlertingWorkspaceLoaded()
       }
 
       popstateListener = () => {
@@ -278,6 +318,8 @@
     if (activeWorkspace === 'domain' && selectedDomain) {
       lastLoadedDomain = selectedDomain
       await loadDomainData(selectedDomain)
+    } else if (activeWorkspace === 'alerting') {
+      await loadAlertingData()
     }
 
     connectIngestStream()
@@ -700,6 +742,49 @@
     }
   }
 
+  async function loadAlertingData({ background = false } = {}) {
+    if (!background) {
+      alertingLoading = true
+      alertingError = null
+    }
+
+    try {
+      const [settingsPayload, insightsPayload] = await Promise.all([
+        getAlertingSettings(),
+        getAlertingInsights()
+      ])
+
+      alertingSettings = settingsPayload ?? null
+      alertingInsights = insightsPayload ?? { summary: {}, domains: [] }
+      alertingInitialized = true
+    } catch (e) {
+      if (background) {
+        return
+      }
+      alertingError = `Failed to load alerting data: ${e.message}`
+    } finally {
+      if (!background) {
+        alertingLoading = false
+      }
+    }
+  }
+
+  async function handleSaveAlertingSettings(nextSettings) {
+    alertingSaving = true
+    alertingError = null
+
+    try {
+      const payload = await saveAlertingSettings(nextSettings)
+      const saved = payload?.settings ?? nextSettings
+      alertingSettings = saved
+      setIngestStatus('Alerting settings saved successfully.')
+    } catch (e) {
+      alertingError = `Failed to save alert settings: ${e.message}`
+    } finally {
+      alertingSaving = false
+    }
+  }
+
   function setSelectedDomain(domain, { persist = true } = {}) {
     selectedDomain = domain
     preferredDomain = domain
@@ -770,6 +855,8 @@
 
       if (activeWorkspace === 'domain' && selectedDomain && domains.includes(selectedDomain)) {
         await loadDomainData(selectedDomain, { background: true })
+      } else if (activeWorkspace === 'alerting' && alertingInitialized) {
+        await loadAlertingData({ background: true })
       }
 
       lastLiveRefreshAt = Date.now()
@@ -815,6 +902,14 @@
 
     if (activeWorkspace === 'ingest') {
       void ensureIngestionWorkspaceLoaded()
+      return
+    }
+
+    if (activeWorkspace === 'alerting') {
+      void ensureAlertingWorkspaceLoaded()
+      if (!alertingInitialized && !alertingLoading) {
+        void loadAlertingData()
+      }
     }
   })
 
@@ -1008,6 +1103,11 @@
                 <path d="m16 16 4 4"></path>
                 <circle cx="11" cy="11" r="1.2" fill="currentColor" stroke="none"></circle>
               </svg>
+            {:else if workspace.id === 'alerting'}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <path d="M6 9a6 6 0 0 1 12 0v5l2 2H4l2-2Z"></path>
+                <path d="M9.5 19a2.5 2.5 0 0 0 5 0"></path>
+              </svg>
             {:else}
               <svg viewBox="0 0 24 24" role="presentation">
                 <path d="M4 7h10"></path>
@@ -1160,6 +1260,23 @@
           />
         {:else}
           <div class="workspace-loading">Loading ingest workspace...</div>
+        {/if}
+      {/if}
+
+      {#if activeWorkspace === 'alerting'}
+        {#if AlertingWorkspace}
+          <AlertingWorkspace
+            {domains}
+            settings={alertingSettings}
+            insights={alertingInsights}
+            loading={alertingLoading}
+            saving={alertingSaving}
+            error={alertingError}
+            onSaveSettings={handleSaveAlertingSettings}
+            onRefreshInsights={() => loadAlertingData()}
+          />
+        {:else}
+          <div class="workspace-loading">Loading alerting workspace...</div>
         {/if}
       {/if}
     </main>
