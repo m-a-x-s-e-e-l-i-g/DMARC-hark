@@ -861,13 +861,26 @@
 
   .checkbox-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 0.5rem;
     font-size: 0.9rem;
     color: #1e293b;
   }
 
-  input,
+  .checkbox-row input[type='checkbox'] {
+    width: 0.98rem;
+    min-width: 0.98rem;
+    height: 0.98rem;
+    margin-top: 0.08rem;
+    flex: 0 0 auto;
+    accent-color: #0284c7;
+  }
+
+  .checkbox-row span {
+    flex: 1 1 auto;
+  }
+
+  input:not([type='checkbox']),
   textarea,
   select {
     width: 100%;
