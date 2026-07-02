@@ -14,6 +14,7 @@ from app.database import (
     create_ingest_run,
     get_db,
     get_all_domains,
+    get_overview_rows,
     get_domain_failures,
     get_ip_geo_cache,
     get_ingest_events,
@@ -286,7 +287,7 @@ def domains():
 def overview():
     conn = _db()
     try:
-        domain_rows = get_all_domains(conn)
+        overview_rows = get_overview_rows(conn)
         domains = []
         totals = {
             "domain_count": 0,
@@ -302,24 +303,38 @@ def overview():
             "no_data_domains": 0,
         }
 
-        for domain_row in domain_rows:
-            domain = domain_row.get("domain")
+        for row in overview_rows:
+            domain = row.get("domain")
             if not domain:
                 continue
 
-            summary = get_domain_summary(conn, domain) or {}
-            latest_report = get_latest_report_metadata(conn, domain)
-
-            total_count = summary.get("total_count") or 0
-            pass_count = summary.get("pass_count") or 0
-            fail_count = summary.get("fail_count") or 0
-            protected_count = summary.get("protected_count") or 0
-            failing_source_count = summary.get("failing_source_count") or 0
-            report_count = summary.get("report_count") or domain_row.get("report_count") or 0
+            total_count = row.get("total_count") or 0
+            pass_count = row.get("pass_count") or 0
+            fail_count = row.get("fail_count") or 0
+            reject_count = row.get("reject_count") or 0
+            quarantine_count = row.get("quarantine_count") or 0
+            protected_count = reject_count + quarantine_count
+            failing_source_count = row.get("failing_source_count") or 0
+            report_count = row.get("report_count") or 0
 
             pass_rate = round((pass_count / total_count) * 100, 2) if total_count else 0
             fail_rate = round((fail_count / total_count) * 100, 2) if total_count else 0
             protected_rate = round((protected_count / total_count) * 100, 2) if total_count else 0
+
+            policy = {
+                "policy_p": row.get("policy_p"),
+                "policy_sp": row.get("policy_sp"),
+                "policy_pct": row.get("policy_pct"),
+                "policy_adkim": row.get("policy_adkim"),
+                "policy_aspf": row.get("policy_aspf"),
+            }
+            latest_report = {
+                "org_name": row.get("latest_org_name"),
+                "email": row.get("latest_email"),
+                "report_id": row.get("latest_report_id"),
+                "date_begin": row.get("latest_date_begin"),
+                "date_end": row.get("latest_date_end"),
+            }
 
             status = _classify_domain_health(
                 total_count=total_count,
@@ -341,7 +356,7 @@ def overview():
                 "protected_rate": protected_rate,
                 "failing_source_count": failing_source_count,
                 "status": status,
-                "policy": summary.get("policy") or {},
+                "policy": policy,
                 "latest_report": latest_report,
             }
             domains.append(domain_data)

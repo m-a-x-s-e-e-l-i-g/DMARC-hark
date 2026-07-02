@@ -385,6 +385,49 @@ def get_all_domains(conn):
     )
 
 
+def get_overview_rows(conn):
+    return _query_rows(
+        conn,
+        """
+        SELECT
+            r.policy_domain AS domain,
+            uniqExact(r.id) AS report_count,
+            sum(ifNull(rc.count, 0)) AS total_count,
+            sum(if(rc.dkim_alignment = 'pass' OR rc.spf_alignment = 'pass', ifNull(rc.count, 0), 0)) AS pass_count,
+            sum(
+                if(
+                    ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                    AND ifNull(rc.spf_alignment, 'fail') != 'pass',
+                    ifNull(rc.count, 0),
+                    0
+                )
+            ) AS fail_count,
+            sum(if(rc.disposition = 'reject', ifNull(rc.count, 0), 0)) AS reject_count,
+            sum(if(rc.disposition = 'quarantine', ifNull(rc.count, 0), 0)) AS quarantine_count,
+            uniqExactIf(
+                coalesce(nullIf(rc.source_ip, ''), '__unknown__'),
+                isNotNull(rc.id)
+                AND ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                AND ifNull(rc.spf_alignment, 'fail') != 'pass'
+            ) AS failing_source_count,
+            argMax(r.policy_p, tuple(ifNull(r.date_end, 0), r.id)) AS policy_p,
+            argMax(r.policy_sp, tuple(ifNull(r.date_end, 0), r.id)) AS policy_sp,
+            argMax(r.policy_pct, tuple(ifNull(r.date_end, 0), r.id)) AS policy_pct,
+            argMax(r.policy_adkim, tuple(ifNull(r.date_end, 0), r.id)) AS policy_adkim,
+            argMax(r.policy_aspf, tuple(ifNull(r.date_end, 0), r.id)) AS policy_aspf,
+            argMax(r.org_name, tuple(ifNull(r.date_end, 0), r.id)) AS latest_org_name,
+            argMax(r.email, tuple(ifNull(r.date_end, 0), r.id)) AS latest_email,
+            argMax(r.report_id, tuple(ifNull(r.date_end, 0), r.id)) AS latest_report_id,
+            argMax(r.date_begin, tuple(ifNull(r.date_end, 0), r.id)) AS latest_date_begin,
+            argMax(r.date_end, tuple(ifNull(r.date_end, 0), r.id)) AS latest_date_end
+        FROM reports r
+        LEFT JOIN records rc ON rc.report_id = r.id
+        GROUP BY r.policy_domain
+        ORDER BY r.policy_domain
+        """
+    )
+
+
 def get_domain_summary(conn, domain):
     domain_q = _quote(domain)
     exists = _query_one(conn, f"SELECT id FROM reports WHERE policy_domain = {domain_q} LIMIT 1")

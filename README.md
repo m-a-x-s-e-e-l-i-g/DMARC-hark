@@ -35,8 +35,6 @@ DMARC-hark/
 │   │   ├── database_clickhouse.py
 │   │   ├── ingest.py       # IMAP fetcher
 │   │   └── parser.py       # DMARC XML parser
-│   ├── tests/
-│   │   └── test_parser.py
 │   ├── Dockerfile
 │   ├── main.py
 │   └── requirements.txt
@@ -126,15 +124,6 @@ If missing, regenerate from `docker.env.example`.
 | `POST` | `/ingest` | Trigger IMAP fetch and import |
 | `GET` | `/ingest/status` | Current ingest state plus recent ingest history |
 | `GET` | `/ingest/logs` | Timeline of ingest events for the active or requested run |
-
----
-
-## Running the tests
-
-```bash
-docker compose --env-file docker.env up -d backend
-docker compose exec backend python tests/test_parser.py
-```
 
 ---
 

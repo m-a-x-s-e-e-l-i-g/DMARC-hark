@@ -14,14 +14,13 @@
     getIngestStreamUrl
   } from './lib/api.js'
   import FleetOverviewWorkspace from './lib/workspaces/FleetOverviewWorkspace.svelte'
-  import DomainInvestigationWorkspace from './lib/workspaces/DomainInvestigationWorkspace.svelte'
-  import IngestionOperationsWorkspace from './lib/workspaces/IngestionOperationsWorkspace.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
   const MAX_CONSOLE_LINES = 500
   const LIVE_REFRESH_INTERVAL_MS = 15000
   const STREAM_RECONNECT_DELAY_MS = 2000
   const STREAM_REFRESH_THROTTLE_MS = 1200
+  const WORKSPACE_PRELOAD_DELAY_MS = 1800
   const WORKSPACE_QUERY_KEY = 'workspace'
   const DOMAIN_QUERY_KEY = 'domain'
   const WORKSPACES = [
@@ -85,10 +84,90 @@
   let keydownListener = null
   let popstateListener = null
   let urlSyncReady = false
+  let DomainInvestigationWorkspace = $state(null)
+  let IngestionOperationsWorkspace = $state(null)
+  let domainWorkspaceLoadPromise = null
+  let ingestionWorkspaceLoadPromise = null
+  let workspacePreloadTimer = null
+  let workspacePreloadIdleCallback = null
 
   const activeWorkspaceMeta = $derived(
     WORKSPACES.find((workspace) => workspace.id === activeWorkspace) ?? WORKSPACES[0]
   )
+
+  async function ensureDomainWorkspaceLoaded() {
+    if (DomainInvestigationWorkspace) {
+      return DomainInvestigationWorkspace
+    }
+
+    if (!domainWorkspaceLoadPromise) {
+      domainWorkspaceLoadPromise = import('./lib/workspaces/DomainInvestigationWorkspace.svelte')
+        .then((module) => {
+          DomainInvestigationWorkspace = module.default
+          return DomainInvestigationWorkspace
+        })
+        .finally(() => {
+          domainWorkspaceLoadPromise = null
+        })
+    }
+
+    return domainWorkspaceLoadPromise
+  }
+
+  async function ensureIngestionWorkspaceLoaded() {
+    if (IngestionOperationsWorkspace) {
+      return IngestionOperationsWorkspace
+    }
+
+    if (!ingestionWorkspaceLoadPromise) {
+      ingestionWorkspaceLoadPromise = import('./lib/workspaces/IngestionOperationsWorkspace.svelte')
+        .then((module) => {
+          IngestionOperationsWorkspace = module.default
+          return IngestionOperationsWorkspace
+        })
+        .finally(() => {
+          ingestionWorkspaceLoadPromise = null
+        })
+    }
+
+    return ingestionWorkspaceLoadPromise
+  }
+
+  function scheduleWorkspacePreload() {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    const preload = () => {
+      workspacePreloadTimer = null
+      workspacePreloadIdleCallback = null
+      void ensureDomainWorkspaceLoaded()
+      void ensureIngestionWorkspaceLoaded()
+    }
+
+    if (typeof window.requestIdleCallback === 'function') {
+      workspacePreloadIdleCallback = window.requestIdleCallback(preload, { timeout: 3000 })
+      return
+    }
+
+    workspacePreloadTimer = window.setTimeout(preload, WORKSPACE_PRELOAD_DELAY_MS)
+  }
+
+  function cancelWorkspacePreload() {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    if (workspacePreloadTimer) {
+      window.clearTimeout(workspacePreloadTimer)
+      workspacePreloadTimer = null
+    }
+
+    if (workspacePreloadIdleCallback && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(workspacePreloadIdleCallback)
+      workspacePreloadIdleCallback = null
+    }
+  }
 
   function normalizeWorkspace(workspaceId) {
     return WORKSPACE_IDS.has(workspaceId) ? workspaceId : DEFAULT_WORKSPACE
@@ -183,6 +262,12 @@
         preferredDomain = initialUrlState.domain
       }
 
+      if (activeWorkspace === 'domain') {
+        void ensureDomainWorkspaceLoaded()
+      } else if (activeWorkspace === 'ingest') {
+        void ensureIngestionWorkspaceLoaded()
+      }
+
       popstateListener = () => {
         applyWorkspaceStateFromUrl()
       }
@@ -199,6 +284,7 @@
     refreshIngestPolling()
     urlSyncReady = true
     syncUrlState(activeWorkspace, selectedDomain)
+    scheduleWorkspacePreload()
   })
 
   onDestroy(() => {
@@ -223,6 +309,8 @@
     if (popstateListener && typeof window !== 'undefined') {
       window.removeEventListener('popstate', popstateListener)
     }
+
+    cancelWorkspacePreload()
   })
 
   async function scrollConsoleToBottom() {
@@ -403,6 +491,22 @@
     }
 
     const eventId = Number.isInteger(entry.id) ? entry.id : null
+
+    if (!ingestConsoleOpen) {
+      if (eventId !== null) {
+        if (eventId <= ingestConsoleLastEventId) {
+          return
+        }
+        ingestConsoleLastEventId = eventId
+      }
+
+      const progressFromEntry = parseProgressFromLogMessage(entry.message)
+      if (progressFromEntry !== null) {
+        ingestProgressPercent = progressFromEntry
+      }
+      return
+    }
+
     if (eventId !== null && ingestConsoleLines.some((line) => line.id === eventId)) {
       return
     }
@@ -703,6 +807,17 @@
     syncUrlState(workspace, domain)
   })
 
+  $effect(() => {
+    if (activeWorkspace === 'domain') {
+      void ensureDomainWorkspaceLoaded()
+      return
+    }
+
+    if (activeWorkspace === 'ingest') {
+      void ensureIngestionWorkspaceLoaded()
+    }
+  })
+
   async function loadIngestState({ refreshData = true } = {}) {
     try {
       const data = await getIngestStatus()
@@ -715,7 +830,11 @@
       refreshIngestProgress()
 
       updateConsoleRunId(data.last_run?.id ?? null)
-      await loadIngestLogs({ fullReload: ingestConsoleLastEventId === 0 })
+      if (ingestConsoleOpen) {
+        await loadIngestLogs({ fullReload: ingestConsoleLastEventId === 0 })
+      } else {
+        refreshIngestProgress()
+      }
 
       if (!wasRunning && backendRunning) {
         stopRequested = false
@@ -1011,29 +1130,37 @@
       {/if}
 
       {#if activeWorkspace === 'domain'}
-        <DomainInvestigationWorkspace
-          {domains}
-          {selectedDomain}
-          {loading}
-          {summary}
-          {sources}
-          {failures}
-          {trend}
-          onSelectDomain={(domain) => setSelectedDomain(domain)}
-        />
+        {#if DomainInvestigationWorkspace}
+          <DomainInvestigationWorkspace
+            {domains}
+            {selectedDomain}
+            {loading}
+            {summary}
+            {sources}
+            {failures}
+            {trend}
+            onSelectDomain={(domain) => setSelectedDomain(domain)}
+          />
+        {:else}
+          <div class="workspace-loading">Loading domain workspace...</div>
+        {/if}
       {/if}
 
       {#if activeWorkspace === 'ingest'}
-        <IngestionOperationsWorkspace
-          ingestRuns={ingestRuns}
-          lastCompletedIngest={lastCompletedIngest}
-          {ingestRunning}
-          {stopRequested}
-          {stopBusy}
-          syncButtonLabel={formatSyncButtonLabel()}
-          onStartIngest={handleIngest}
-          onStopIngest={handleStopIngest}
-        />
+        {#if IngestionOperationsWorkspace}
+          <IngestionOperationsWorkspace
+            ingestRuns={ingestRuns}
+            lastCompletedIngest={lastCompletedIngest}
+            {ingestRunning}
+            {stopRequested}
+            {stopBusy}
+            syncButtonLabel={formatSyncButtonLabel()}
+            onStartIngest={handleIngest}
+            onStopIngest={handleStopIngest}
+          />
+        {:else}
+          <div class="workspace-loading">Loading ingest workspace...</div>
+        {/if}
       {/if}
     </main>
   </div>
@@ -1074,6 +1201,16 @@
     grid-template-columns: 300px minmax(0, 1fr);
     gap: 1rem;
     padding: 1rem;
+  }
+
+  .workspace-loading {
+    margin: 0 1.5rem;
+    padding: 1rem;
+    border-radius: 12px;
+    border: 1px dashed #cbd5e1;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 0.9rem;
   }
 
   .sidebar {
@@ -1719,6 +1856,10 @@
     .sync-console {
       margin-inline: 1rem;
       padding-inline: 0.9rem;
+    }
+
+    .workspace-loading {
+      margin-inline: 1rem;
     }
 
     .workspace-header {

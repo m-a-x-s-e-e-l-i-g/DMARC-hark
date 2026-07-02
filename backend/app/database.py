@@ -47,6 +47,10 @@ def get_all_domains(conn):
     return _module_for_connection(conn).get_all_domains(conn)
 
 
+def get_overview_rows(conn):
+    return _module_for_connection(conn).get_overview_rows(conn)
+
+
 def get_domain_summary(conn, domain):
     return _module_for_connection(conn).get_domain_summary(conn, domain)
 
