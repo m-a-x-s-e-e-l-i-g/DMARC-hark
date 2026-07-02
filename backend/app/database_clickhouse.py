@@ -761,6 +761,44 @@ def get_ip_geo_cache(conn, source_ip):
     )
 
 
+def get_ip_geo_cache_bulk(conn, source_ips):
+    if not isinstance(source_ips, (list, tuple, set)):
+        return {}
+
+    normalized_ips = sorted({str(value).strip() for value in source_ips if str(value).strip()})
+    if not normalized_ips:
+        return {}
+
+    ips_q = ", ".join(_quote(ip) for ip in normalized_ips)
+    rows = _query_rows(
+        conn,
+        f"""
+        SELECT
+            ip_address,
+            argMax(country_code, updated_at) AS country_code,
+            argMax(country_name, updated_at) AS country_name,
+            argMax(latitude, updated_at) AS latitude,
+            argMax(longitude, updated_at) AS longitude,
+            argMax(provider, updated_at) AS provider
+        FROM ip_geo_cache
+        WHERE ip_address IN ({ips_q})
+        GROUP BY ip_address
+        """
+    )
+
+    return {
+        row["ip_address"]: {
+            "country_code": row.get("country_code"),
+            "country_name": row.get("country_name"),
+            "latitude": row.get("latitude"),
+            "longitude": row.get("longitude"),
+            "provider": row.get("provider"),
+        }
+        for row in rows
+        if row.get("ip_address")
+    }
+
+
 def upsert_ip_geo_cache(conn, source_ip, geo):
     if not source_ip or geo is None:
         return

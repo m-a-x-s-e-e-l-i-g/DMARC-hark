@@ -25,6 +25,7 @@ from app.database import (
     get_overview_rows,
     get_domain_failures,
     get_ip_geo_cache,
+    get_ip_geo_cache_bulk,
     get_ingest_events,
     get_ingest_runs,
     get_domain_sources,
@@ -52,6 +53,14 @@ def _geo_lookup_workers():
 
 def _allow_database_reset():
     return os.environ.get("ALLOW_DB_RESET", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _geo_lookup_queue_limit_per_request():
+    raw = os.environ.get("IP_GEOLOOKUP_QUEUE_LIMIT_PER_REQUEST", "200")
+    try:
+        return max(0, min(int(raw), 5000))
+    except (TypeError, ValueError):
+        return 200
 
 
 _GEO_LOOKUP_EXECUTOR = ThreadPoolExecutor(max_workers=_geo_lookup_workers())
@@ -736,6 +745,14 @@ def _save_cached_geo(conn, source_ip, geo):
     upsert_ip_geo_cache(conn, source_ip, geo)
 
 
+def _apply_geo_to_row(row, geo):
+    row["country_code"] = geo.get("country_code")
+    row["country_name"] = geo.get("country_name") or "Unknown"
+    row["latitude"] = geo.get("latitude")
+    row["longitude"] = geo.get("longitude")
+    row["geo_provider"] = geo.get("provider")
+
+
 def _set_unknown_geo(row, provider="none"):
     row["country_code"] = None
     row["country_name"] = "Unknown"
@@ -831,11 +848,7 @@ def _enrich_source_with_geo(conn, row):
     source_ip = row.get("source_ip")
     cached = _get_cached_geo(conn, source_ip)
     if cached:
-        row["country_code"] = cached.get("country_code")
-        row["country_name"] = cached.get("country_name") or "Unknown"
-        row["latitude"] = cached.get("latitude")
-        row["longitude"] = cached.get("longitude")
-        row["geo_provider"] = cached.get("provider")
+        _apply_geo_to_row(row, cached)
         return
 
     db_path = current_app.config.get("DB_PATH")
@@ -846,11 +859,7 @@ def _enrich_source_with_geo(conn, row):
         return
 
     geo = _lookup_ip_geolocation(source_ip)
-    row["country_code"] = geo.get("country_code")
-    row["country_name"] = geo.get("country_name") or "Unknown"
-    row["latitude"] = geo.get("latitude")
-    row["longitude"] = geo.get("longitude")
-    row["geo_provider"] = geo.get("provider")
+    _apply_geo_to_row(row, geo)
     _save_cached_geo(conn, source_ip, geo)
 
 
@@ -1045,14 +1054,45 @@ def domain_sources(domain):
         known_networks = _load_known_source_networks()
         rows = get_domain_sources(conn, domain)
         include_geo = _should_geo_lookup()
+
+        cached_geo_by_ip = {}
+        live_geo_lookup = False
+        queue_lookup_budget = 0
+        db_path = current_app.config.get("DB_PATH")
+
+        if include_geo:
+            source_ips = [row.get("source_ip") for row in rows if row.get("source_ip")]
+            cached_geo_by_ip = get_ip_geo_cache_bulk(conn, source_ips)
+            live_geo_lookup = _should_geo_lookup_live()
+            queue_lookup_budget = _geo_lookup_queue_limit_per_request()
+
         for row in rows:
             is_known = _is_known_source_ip(row.get("source_ip"), known_networks)
             row["is_known_source"] = is_known
             row["source_trust"] = "first_party" if is_known else "unknown"
-            if include_geo:
-                _enrich_source_with_geo(conn, row)
-            else:
+
+            if not include_geo:
                 _set_unknown_geo(row, provider="disabled")
+                continue
+
+            source_ip = row.get("source_ip")
+            cached_geo = cached_geo_by_ip.get(source_ip)
+            if cached_geo:
+                _apply_geo_to_row(row, cached_geo)
+                continue
+
+            if live_geo_lookup:
+                geo = _lookup_ip_geolocation(source_ip)
+                _apply_geo_to_row(row, geo)
+                if source_ip:
+                    _save_cached_geo(conn, source_ip, geo)
+                    cached_geo_by_ip[source_ip] = geo
+                continue
+
+            _set_unknown_geo(row, provider="queued" if source_ip else "none")
+            if source_ip and queue_lookup_budget > 0:
+                _schedule_geo_lookup(source_ip, db_path, "clickhouse")
+                queue_lookup_budget -= 1
 
         return jsonify(rows)
     finally:

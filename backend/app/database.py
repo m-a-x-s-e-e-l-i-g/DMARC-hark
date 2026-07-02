@@ -95,6 +95,10 @@ def get_ip_geo_cache(conn, source_ip):
     return _module_for_connection(conn).get_ip_geo_cache(conn, source_ip)
 
 
+def get_ip_geo_cache_bulk(conn, source_ips):
+    return _module_for_connection(conn).get_ip_geo_cache_bulk(conn, source_ips)
+
+
 def upsert_ip_geo_cache(conn, source_ip, geo):
     return _module_for_connection(conn).upsert_ip_geo_cache(conn, source_ip, geo)
 
