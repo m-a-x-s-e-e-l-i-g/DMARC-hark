@@ -1,9 +1,157 @@
 <script>
+  import { onDestroy, onMount, tick } from 'svelte'
+  import L from 'leaflet'
+  import 'leaflet/dist/leaflet.css'
+
   let { sources = [] } = $props()
 
-  const geoRows = $derived(
-    sources.filter((row) => Number.isFinite(row.latitude) && Number.isFinite(row.longitude))
-  )
+  let mapContainer = $state(null)
+  let map = null
+  let markersLayer = null
+  let mapReady = $state(false)
+  let mapTileError = $state(false)
+
+  const mappableRows = $derived.by(() => {
+    return sources
+      .map((row) => {
+        const latitude = Number(row.latitude)
+        const longitude = Number(row.longitude)
+        const countryName = String(row.country_name ?? '').trim()
+        const countryCode = String(row.country_code ?? '').trim().toUpperCase()
+
+        return {
+          ...row,
+          latitude,
+          longitude,
+          countryName,
+          countryCode,
+        }
+      })
+      .filter((row) => {
+        if (!Number.isFinite(row.latitude) || !Number.isFinite(row.longitude)) {
+          return false
+        }
+
+        if (Math.abs(row.latitude) > 90 || Math.abs(row.longitude) > 180) {
+          return false
+        }
+
+        if (!row.countryName || row.countryName.toLowerCase() === 'unknown') {
+          return false
+        }
+
+        if (!row.countryCode || row.countryCode === '--') {
+          return false
+        }
+
+        return true
+      })
+  })
+
+  function markerColor(row) {
+    return row.is_known_source ? '#16a34a' : '#ea580c'
+  }
+
+  function markerPopup(row) {
+    const ip = row.source_ip ?? 'Unknown IP'
+    const country = row.countryName || 'Unknown country'
+    const count = Number(row.total_count ?? 0).toLocaleString()
+    return `<strong>${ip}</strong><br>${country}<br>Messages: ${count}`
+  }
+
+  function resetMapView() {
+    if (!map) {
+      return
+    }
+
+    map.setView([22, 8], 2, { animate: false })
+  }
+
+  function renderMarkers(rows) {
+    if (!markersLayer || !map) {
+      return
+    }
+
+    markersLayer.clearLayers()
+
+    if (!rows || rows.length === 0) {
+      resetMapView()
+      return
+    }
+
+    const latLngs = []
+    for (const row of rows) {
+      const marker = L.circleMarker([row.latitude, row.longitude], {
+        radius: 6,
+        color: '#ffffff',
+        weight: 1,
+        fillColor: markerColor(row),
+        fillOpacity: 0.95,
+      })
+      marker.bindPopup(markerPopup(row))
+      markersLayer.addLayer(marker)
+      latLngs.push([row.latitude, row.longitude])
+    }
+
+    const bounds = L.latLngBounds(latLngs)
+    if (bounds.isValid()) {
+      map.fitBounds(bounds.pad(0.25), {
+        animate: false,
+        maxZoom: 6,
+      })
+    }
+  }
+
+  onMount(async () => {
+    if (!mapContainer || typeof window === 'undefined') {
+      return
+    }
+
+    map = L.map(mapContainer, {
+      zoomControl: true,
+      scrollWheelZoom: true,
+      worldCopyJump: true,
+      minZoom: 1,
+    })
+
+    resetMapView()
+
+    const tileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
+      detectRetina: true,
+    })
+
+    tileLayer.on('tileerror', () => {
+      mapTileError = true
+    })
+
+    tileLayer.addTo(map)
+    markersLayer = L.layerGroup().addTo(map)
+
+    mapReady = true
+    await tick()
+    map.invalidateSize()
+    renderMarkers(mappableRows)
+  })
+
+  onDestroy(() => {
+    if (map) {
+      map.remove()
+      map = null
+      markersLayer = null
+      mapReady = false
+    }
+  })
+
+  $effect(() => {
+    const rows = mappableRows
+    if (!mapReady) {
+      return
+    }
+
+    renderMarkers(rows)
+  })
 
   const countryRows = $derived.by(() => {
     const bucket = new Map()
@@ -38,14 +186,6 @@
       return b.total_count - a.total_count
     })
   })
-
-  function projectX(lon) {
-    return ((Number(lon) + 180) / 360) * 100
-  }
-
-  function projectY(lat) {
-    return ((90 - Number(lat)) / 180) * 100
-  }
 </script>
 
 <section class="geo-panel">
@@ -61,16 +201,12 @@
     <article class="map-card">
       <h3>Source map</h3>
       <div class="map-area" role="img" aria-label="Source IP geolocation map">
-        {#if geoRows.length === 0}
-          <p class="map-empty">No mappable coordinates yet.</p>
-        {:else}
-          {#each geoRows as row}
-            <span
-              class={`dot ${row.is_known_source ? 'known' : 'unknown'}`}
-              style={`left:${projectX(row.longitude)}%; top:${projectY(row.latitude)}%;`}
-              title={`${row.source_ip ?? 'Unknown IP'} - ${row.country_name ?? 'Unknown'}`}
-            ></span>
-          {/each}
+        <div class="leaflet-map" bind:this={mapContainer}></div>
+
+        {#if mapTileError}
+          <p class="map-empty warning">Map tiles failed to load. Check network access for basemap tiles.</p>
+        {:else if mappableRows.length === 0}
+          <p class="map-empty">No mappable coordinates with known location yet.</p>
         {/if}
       </div>
       <div class="legend">
@@ -169,12 +305,22 @@
     position: relative;
     border: 1px solid #dbeafe;
     border-radius: 12px;
+    aspect-ratio: 2 / 1;
     min-height: 220px;
-    background:
-      linear-gradient(0deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px) 0 0 / 100% 25%,
-      linear-gradient(90deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px) 0 0 / 16.666% 100%,
-      linear-gradient(135deg, #f8fbff 0%, #eef5ff 100%);
+    background: #e2e8f0;
     overflow: hidden;
+  }
+
+  .leaflet-map {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+  }
+
+  .leaflet-map :global(.leaflet-control-attribution) {
+    font-size: 0.62rem;
   }
 
   .map-empty {
@@ -184,6 +330,15 @@
     place-items: center;
     color: #64748b;
     font-size: 0.85rem;
+    z-index: 2;
+    background: rgba(255, 255, 255, 0.72);
+    text-align: center;
+    padding: 0.6rem;
+  }
+
+  .map-empty.warning {
+    color: #92400e;
+    background: rgba(255, 251, 235, 0.82);
   }
 
   .dot {
@@ -194,6 +349,7 @@
     transform: translate(-50%, -50%);
     border: 1px solid rgba(255, 255, 255, 0.9);
     box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.12);
+    z-index: 2;
   }
 
   .dot.known {
