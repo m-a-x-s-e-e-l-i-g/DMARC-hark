@@ -1,5 +1,14 @@
 <script>
-  let { overview = null, selectedDomain = '', onSelectDomain = () => {} } = $props()
+  let {
+    overview = null,
+    loading = false,
+    error = null,
+    lastUpdatedAt = null,
+    staleAfterMs = 3 * 60 * 1000,
+    selectedDomain = '',
+    onRetryOverview = () => {},
+    onSelectDomain = () => {}
+  } = $props()
 
   const totals = $derived(overview?.totals ?? {})
   const domains = $derived(Array.isArray(overview?.domains) ? overview.domains : [])
@@ -56,6 +65,36 @@
     })
   }
 
+  function formatRefreshAge(timestamp) {
+    if (!timestamp) {
+      return 'Not refreshed yet'
+    }
+
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000))
+    if (elapsedSeconds < 8) {
+      return 'Updated just now'
+    }
+
+    if (elapsedSeconds < 60) {
+      return `Updated ${elapsedSeconds}s ago`
+    }
+
+    const elapsedMinutes = Math.floor(elapsedSeconds / 60)
+    if (elapsedMinutes < 60) {
+      return `Updated ${elapsedMinutes}m ago`
+    }
+
+    return `Updated ${new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+  }
+
+  function isStale(timestamp) {
+    if (!timestamp) {
+      return true
+    }
+
+    return Date.now() - timestamp > staleAfterMs
+  }
+
   function selectDomain(domain) {
     if (!domain) {
       return
@@ -72,9 +111,32 @@
       <h2>Cross-domain DMARC health</h2>
       <p class="subcopy">Use this to spot domains that need attention before diving into domain-specific details.</p>
     </div>
+
+    <div class="status-row">
+      <span class={`refresh-chip ${isStale(lastUpdatedAt) ? 'stale' : 'fresh'}`}>
+        {loading && !lastUpdatedAt ? 'Loading overview...' : formatRefreshAge(lastUpdatedAt)}
+      </span>
+      <button class="retry-btn" onclick={onRetryOverview} disabled={loading}>
+        {loading ? 'Refreshing...' : 'Retry'}
+      </button>
+    </div>
   </div>
 
-  {#if domains.length === 0}
+  {#if error}
+    <p class="overview-error">{error}</p>
+  {/if}
+
+  {#if loading && domains.length === 0}
+    <div class="kpi-grid" aria-hidden="true">
+      {#each Array(5) as _}
+        <article class="kpi-card skeleton-card">
+          <p class="skeleton-line short"></p>
+          <p class="skeleton-line wide"></p>
+        </article>
+      {/each}
+    </div>
+    <div class="table-skeleton">Loading cross-domain data...</div>
+  {:else if domains.length === 0}
     <p class="empty">No domains available yet. Start a mailbox sync to build a global overview.</p>
   {:else}
     <div class="kpi-grid">
@@ -156,6 +218,63 @@
 
   .panel-head {
     margin-bottom: 0.85rem;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.8rem;
+  }
+
+  .status-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .refresh-chip {
+    font-size: 0.73rem;
+    border-radius: 999px;
+    padding: 0.24rem 0.52rem;
+    border: 1px solid transparent;
+    font-weight: 620;
+    white-space: nowrap;
+  }
+
+  .refresh-chip.fresh {
+    color: #065f46;
+    border-color: #bbf7d0;
+    background: #f0fdf4;
+  }
+
+  .refresh-chip.stale {
+    color: #92400e;
+    border-color: #fde68a;
+    background: #fffbeb;
+  }
+
+  .retry-btn {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 0.27rem 0.56rem;
+    background: #f8fafc;
+    color: #1e293b;
+    font-size: 0.78rem;
+    font-weight: 620;
+    cursor: pointer;
+  }
+
+  .retry-btn:disabled {
+    cursor: wait;
+    color: #94a3b8;
+  }
+
+  .overview-error {
+    margin-bottom: 0.85rem;
+    border: 1px solid #fecaca;
+    border-radius: 10px;
+    background: #fff1f2;
+    color: #b91c1c;
+    padding: 0.55rem 0.65rem;
+    font-size: 0.82rem;
   }
 
   .eyebrow {
@@ -207,6 +326,37 @@
     text-transform: uppercase;
     color: #64748b;
     font-weight: 700;
+  }
+
+  .skeleton-card {
+    gap: 0.5rem;
+  }
+
+  .skeleton-line {
+    border-radius: 6px;
+    background: linear-gradient(90deg, #e2e8f0, #f1f5f9, #e2e8f0);
+    background-size: 200% 100%;
+    animation: shimmer 1.1s linear infinite;
+  }
+
+  .skeleton-line.short {
+    height: 0.62rem;
+    width: 55%;
+  }
+
+  .skeleton-line.wide {
+    height: 1.25rem;
+    width: 80%;
+  }
+
+  .table-skeleton {
+    border: 1px dashed #cbd5e1;
+    border-radius: 12px;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 0.86rem;
+    padding: 1.3rem 0.9rem;
+    text-align: center;
   }
 
   .kpi-card strong {
@@ -324,6 +474,26 @@
     .overview-panel {
       margin-inline: 1rem;
       padding: 0.9rem;
+    }
+
+    .panel-head {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .status-row {
+      justify-content: space-between;
+      width: 100%;
+    }
+  }
+
+  @keyframes shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+
+    100% {
+      background-position: -100% 0;
     }
   }
 </style>

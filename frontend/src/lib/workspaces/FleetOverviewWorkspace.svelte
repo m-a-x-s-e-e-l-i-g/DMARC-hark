@@ -3,7 +3,12 @@
 
   let {
     overview = { totals: {}, domains: [] },
+    loading = false,
+    error = null,
+    lastUpdatedAt = null,
+    staleAfterMs = 3 * 60 * 1000,
     selectedDomain = '',
+    onRetryOverview = () => {},
     onSelectDomain = () => {}
   } = $props()
 </script>
@@ -21,7 +26,12 @@
 
   <GlobalOverview
     {overview}
+    {loading}
+    {error}
+    {lastUpdatedAt}
+    {staleAfterMs}
     {selectedDomain}
+    {onRetryOverview}
     onSelectDomain={(domain) => onSelectDomain(domain)}
   />
 </section>

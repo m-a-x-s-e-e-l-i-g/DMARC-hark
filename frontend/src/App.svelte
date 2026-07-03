@@ -17,6 +17,7 @@
     getIngestLogs,
     getIngestStreamUrl
   } from './lib/api.js'
+  import AttentionQueueWorkspace from './lib/workspaces/AttentionQueueWorkspace.svelte'
   import FleetOverviewWorkspace from './lib/workspaces/FleetOverviewWorkspace.svelte'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
@@ -26,8 +27,17 @@
   const STREAM_REFRESH_THROTTLE_MS = 1200
   const WORKSPACE_PRELOAD_DELAY_MS = 1800
   const INGEST_STORAGE_BACKGROUND_REFRESH_INTERVAL_MS = 60000
+  const DATA_STALE_AFTER_MS = 3 * 60 * 1000
   const WORKSPACE_QUERY_KEY = 'workspace'
   const DOMAIN_QUERY_KEY = 'domain'
+
+  function createDataStatus() {
+    return {
+      loading: false,
+      error: null,
+      lastUpdatedAt: null
+    }
+  }
   const WORKSPACES = [
     {
       id: 'overview',
@@ -35,6 +45,13 @@
       short: 'Cross-domain risk visibility',
       heading: 'Monitor every domain in one place',
       description: 'Start broad to find risky domains fast, then drill into a single domain for root-cause analysis.'
+    },
+    {
+      id: 'queue',
+      label: 'Needs attention',
+      short: 'Prioritized triage queue',
+      heading: 'Triage risky domains faster',
+      description: 'Use a dedicated queue to prioritize domains by active risk signals before deep investigation.'
     },
     {
       id: 'domain',
@@ -64,10 +81,19 @@
   let domains = $state([])
   let selectedDomain = $state('')
   let overview = $state({ totals: {}, domains: [] })
+  let overviewLoading = $state(false)
+  let overviewError = $state(null)
+  let overviewLastUpdatedAt = $state(null)
   let summary = $state(null)
   let sources = $state([])
   let failures = $state([])
   let trend = $state([])
+  let domainDataStatus = $state({
+    summary: createDataStatus(),
+    sources: createDataStatus(),
+    failures: createDataStatus(),
+    trend: createDataStatus()
+  })
   let alertingSettings = $state(null)
   let alertingInsights = $state(null)
   let alertingLoading = $state(false)
@@ -118,6 +144,25 @@
   const activeWorkspaceMeta = $derived(
     WORKSPACES.find((workspace) => workspace.id === activeWorkspace) ?? WORKSPACES[0]
   )
+
+  function setDomainDataStatus(section, updates) {
+    const current = domainDataStatus[section]
+    if (!current) {
+      return
+    }
+
+    domainDataStatus[section] = {
+      ...current,
+      ...updates
+    }
+  }
+
+  function resetDomainDataStatus() {
+    domainDataStatus.summary = createDataStatus()
+    domainDataStatus.sources = createDataStatus()
+    domainDataStatus.failures = createDataStatus()
+    domainDataStatus.trend = createDataStatus()
+  }
 
   async function ensureDomainWorkspaceLoaded() {
     if (DomainInvestigationWorkspace) {
@@ -734,18 +779,33 @@
   }
 
   async function loadOverview({ background = false } = {}) {
+    if (!background) {
+      overviewLoading = true
+      overviewError = null
+    }
+
     try {
       const data = await getOverview()
       overview = {
         totals: data?.totals ?? {},
         domains: Array.isArray(data?.domains) ? data.domains : []
       }
+      overviewError = null
+      overviewLastUpdatedAt = Date.now()
     } catch (e) {
       if (background) {
         return
       }
-      error = `Failed to load overview: ${e.message}`
+      overviewError = `Failed to load overview: ${e.message}`
+    } finally {
+      if (!background) {
+        overviewLoading = false
+      }
     }
+  }
+
+  async function handleRetryOverview() {
+    await Promise.all([loadDomains(), loadOverview()])
   }
 
   async function loadAlertingData({ background = false } = {}) {
@@ -836,9 +896,129 @@
     selectedDomain = ''
     preferredDomain = ''
     lastLoadedDomain = ''
+    resetDomainDataStatus()
 
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(DOMAIN_STORAGE_KEY)
+    }
+  }
+
+  async function loadDomainSummaryData(domain, { background = false } = {}) {
+    if (!background) {
+      setDomainDataStatus('summary', { loading: true, error: null })
+    }
+
+    try {
+      const payload = await getDomainSummary(domain)
+      summary = payload ?? null
+      setDomainDataStatus('summary', { error: null, lastUpdatedAt: Date.now() })
+      return true
+    } catch (e) {
+      if (!background) {
+        setDomainDataStatus('summary', { error: e.message })
+      }
+      return false
+    } finally {
+      if (!background) {
+        setDomainDataStatus('summary', { loading: false })
+      }
+    }
+  }
+
+  async function loadDomainSourcesData(domain, { background = false, skip = false } = {}) {
+    if (skip) {
+      return true
+    }
+
+    if (!background) {
+      setDomainDataStatus('sources', { loading: true, error: null })
+    }
+
+    try {
+      const payload = await getDomainSources(domain)
+      sources = payload?.sources ?? payload ?? []
+      setDomainDataStatus('sources', { error: null, lastUpdatedAt: Date.now() })
+      return true
+    } catch (e) {
+      if (!background) {
+        setDomainDataStatus('sources', { error: e.message })
+      }
+      return false
+    } finally {
+      if (!background) {
+        setDomainDataStatus('sources', { loading: false })
+      }
+    }
+  }
+
+  async function loadDomainFailuresData(domain, { background = false } = {}) {
+    if (!background) {
+      setDomainDataStatus('failures', { loading: true, error: null })
+    }
+
+    try {
+      const payload = await getDomainFailures(domain)
+      failures = payload?.failures ?? payload ?? []
+      setDomainDataStatus('failures', { error: null, lastUpdatedAt: Date.now() })
+      return true
+    } catch (e) {
+      if (!background) {
+        setDomainDataStatus('failures', { error: e.message })
+      }
+      return false
+    } finally {
+      if (!background) {
+        setDomainDataStatus('failures', { loading: false })
+      }
+    }
+  }
+
+  async function loadDomainTrendData(domain, { background = false } = {}) {
+    if (!background) {
+      setDomainDataStatus('trend', { loading: true, error: null })
+    }
+
+    try {
+      const payload = await getDomainTrend(domain)
+      trend = payload?.trend ?? payload ?? []
+      setDomainDataStatus('trend', { error: null, lastUpdatedAt: Date.now() })
+      return true
+    } catch (e) {
+      if (!background) {
+        setDomainDataStatus('trend', { error: e.message })
+      }
+      return false
+    } finally {
+      if (!background) {
+        setDomainDataStatus('trend', { loading: false })
+      }
+    }
+  }
+
+  async function retryDomainDataSection(section) {
+    if (!selectedDomain) {
+      return
+    }
+
+    error = null
+
+    if (section === 'summary') {
+      await loadDomainSummaryData(selectedDomain)
+      return
+    }
+
+    if (section === 'sources') {
+      await loadDomainSourcesData(selectedDomain)
+      return
+    }
+
+    if (section === 'failures') {
+      await loadDomainFailuresData(selectedDomain)
+      return
+    }
+
+    if (section === 'trend') {
+      await loadDomainTrendData(selectedDomain)
     }
   }
 
@@ -848,29 +1028,26 @@
       error = null
     }
 
-    try {
-      const sourcePromise = background ? Promise.resolve(null) : getDomainSources(domain)
-      const [sum, src, fail, tnd] = await Promise.all([
-        getDomainSummary(domain),
-        sourcePromise,
-        getDomainFailures(domain),
-        getDomainTrend(domain)
-      ])
-      summary = sum
-      if (src !== null) {
-        sources = src.sources ?? src ?? []
+    const [summaryOk, sourcesOk, failuresOk, trendOk] = await Promise.all([
+      loadDomainSummaryData(domain, { background }),
+      loadDomainSourcesData(domain, { background, skip: background }),
+      loadDomainFailuresData(domain, { background }),
+      loadDomainTrendData(domain, { background })
+    ])
+
+    if (!background) {
+      const failedSections = []
+
+      if (!summaryOk) failedSections.push('summary')
+      if (!sourcesOk) failedSections.push('sources')
+      if (!failuresOk) failedSections.push('failures')
+      if (!trendOk) failedSections.push('trend')
+
+      if (failedSections.length === 4) {
+        error = 'Failed to load domain data. Retry from the section status controls.'
       }
-      failures = fail.failures ?? fail ?? []
-      trend = tnd.trend ?? tnd ?? []
-    } catch (e) {
-      if (background) {
-        return
-      }
-      error = `Failed to load data: ${e.message}`
-    } finally {
-      if (!background) {
-        loading = false
-      }
+
+      loading = false
     }
   }
 
@@ -1146,6 +1323,13 @@
                 <path d="m16 16 4 4"></path>
                 <circle cx="11" cy="11" r="1.2" fill="currentColor" stroke="none"></circle>
               </svg>
+            {:else if workspace.id === 'queue'}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <path d="M5 7h14"></path>
+                <path d="M5 12h9"></path>
+                <path d="M5 17h7"></path>
+                <circle cx="17.5" cy="12" r="2.5"></circle>
+              </svg>
             {:else if workspace.id === 'alerting'}
               <svg viewBox="0 0 24 24" role="presentation">
                 <path d="M6 9a6 6 0 0 1 12 0v5l2 2H4l2-2Z"></path>
@@ -1167,33 +1351,6 @@
         </button>
       {/each}
     </nav>
-
-    <section class="sidebar-card">
-      <p class="card-label">Domain focus</p>
-      {#if selectedDomain}
-        <p class="card-value">{selectedDomain}</p>
-        <p class="card-copy">Detailed domain filtering lives inside Domain investigation to keep context clean.</p>
-      {:else if domains.length === 0}
-        <p class="card-value muted">No domains imported</p>
-        <p class="card-copy">Run a mailbox sync in Ingestion operations to build your fleet-wide view.</p>
-      {:else}
-        <p class="card-value muted">No domain selected</p>
-        <p class="card-copy">Open Domain investigation and choose a domain from the dedicated domain filter.</p>
-      {/if}
-    </section>
-
-    <section class="sidebar-card">
-      <p class="card-label">Sync monitor</p>
-      <p class="card-value">{ingestRunning ? 'Mailbox sync running' : 'Mailbox sync idle'}</p>
-      <button
-        onclick={() => toggleIngestConsole()}
-        class="action-btn console-btn sidebar-console-btn"
-        aria-pressed={ingestConsoleOpen}
-      >
-        {ingestConsoleOpen ? 'Hide sync console' : 'Show sync console'}
-      </button>
-      <p class="card-copy">Console visibility is global, while start/stop controls stay in Ingestion operations.</p>
-    </section>
   </aside>
 
   <div class="main-column">
@@ -1267,7 +1424,25 @@
       {#if activeWorkspace === 'overview'}
         <FleetOverviewWorkspace
           {overview}
+          loading={overviewLoading}
+          error={overviewError}
+          lastUpdatedAt={overviewLastUpdatedAt}
+          staleAfterMs={DATA_STALE_AFTER_MS}
           {selectedDomain}
+          onRetryOverview={handleRetryOverview}
+          onSelectDomain={(domain) => openDomainWorkspace(domain)}
+        />
+      {/if}
+
+      {#if activeWorkspace === 'queue'}
+        <AttentionQueueWorkspace
+          {overview}
+          loading={overviewLoading}
+          error={overviewError}
+          lastUpdatedAt={overviewLastUpdatedAt}
+          staleAfterMs={DATA_STALE_AFTER_MS}
+          {selectedDomain}
+          onRetryOverview={handleRetryOverview}
           onSelectDomain={(domain) => openDomainWorkspace(domain)}
         />
       {/if}
@@ -1282,6 +1457,12 @@
             {sources}
             {failures}
             {trend}
+            {domainDataStatus}
+            staleAfterMs={DATA_STALE_AFTER_MS}
+            onRetrySummary={() => retryDomainDataSection('summary')}
+            onRetrySources={() => retryDomainDataSection('sources')}
+            onRetryFailures={() => retryDomainDataSection('failures')}
+            onRetryTrend={() => retryDomainDataSection('trend')}
             onSelectDomain={(domain) => setSelectedDomain(domain)}
           />
         {:else}
@@ -1388,7 +1569,6 @@
     background: linear-gradient(180deg, #ffffff 0%, #f9fcff 100%);
     box-shadow: var(--shadow);
     display: grid;
-    grid-template-rows: auto auto auto auto;
     align-content: start;
     gap: 0.85rem;
     overflow-y: auto;
@@ -1505,46 +1685,6 @@
     font-size: 0.74rem;
     color: #64748b;
     line-height: 1.25;
-  }
-
-  .sidebar-card {
-    border: 1px solid #dbe7f3;
-    border-radius: 14px;
-    padding: 0.75rem;
-    background: #ffffff;
-    display: grid;
-    gap: 0.42rem;
-  }
-
-  .card-label {
-    font-size: 0.68rem;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    font-weight: 700;
-    color: #64748b;
-  }
-
-  .card-value {
-    font-size: 0.92rem;
-    font-weight: 670;
-    color: #0f172a;
-    line-height: 1.3;
-    word-break: break-word;
-  }
-
-  .card-value.muted {
-    color: #334155;
-  }
-
-  .card-copy {
-    font-size: 0.78rem;
-    line-height: 1.4;
-    color: #64748b;
-  }
-
-  .sidebar-console-btn {
-    justify-content: center;
-    margin-top: 0.2rem;
   }
 
   .main-column {
