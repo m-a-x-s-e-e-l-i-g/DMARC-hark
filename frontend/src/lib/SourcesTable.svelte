@@ -1,9 +1,27 @@
 <script>
   import mailCampaignsLogo from '../static/images/mailcampaigns-logo.svg'
 
-  let { sources } = $props()
+  let {
+    sources,
+    sourceTrustOverrides = {},
+    onUpdateSourceTrust = () => {},
+    onInspectSource = () => {},
+  } = $props()
   let sourceFilter = $state('all')
   let sortMode = $state('volume_desc')
+
+  function trustForRow(row) {
+    const override = sourceTrustOverrides?.[row?.source_ip]
+    if (override?.trust) {
+      return override.trust
+    }
+
+    return row?.is_known_source ? 'known' : 'unknown'
+  }
+
+  function isKnownSource(row) {
+    return trustForRow(row) === 'known'
+  }
 
   const sorted = $derived.by(() => {
     const rows = sources ? [...sources] : []
@@ -32,10 +50,16 @@
   const filtered = $derived(
     sorted.filter((row) => {
       if (sourceFilter === 'first_party') {
-        return row.is_known_source
+        return trustForRow(row) === 'known'
       }
       if (sourceFilter === 'external') {
-        return !row.is_known_source
+        return trustForRow(row) !== 'known'
+      }
+      if (sourceFilter === 'watchlist') {
+        return trustForRow(row) === 'watchlist'
+      }
+      if (sourceFilter === 'suppressed') {
+        return trustForRow(row) === 'suppressed'
       }
       return true
     })
@@ -56,12 +80,14 @@
   const suspiciousUnknownRows = $derived(
     sorted.filter((row) => {
       const hasFailures = (row.fail_count ?? 0) > 0 || (row.reject_count ?? 0) > 0 || (row.quarantine_count ?? 0) > 0
-      return !row.is_known_source && hasFailures
+      return trustForRow(row) !== 'known' && trustForRow(row) !== 'suppressed' && hasFailures
     })
   )
 
-  const firstPartyCount = $derived(sorted.filter((row) => row.is_known_source).length)
-  const externalCount = $derived(sorted.filter((row) => !row.is_known_source).length)
+  const firstPartyCount = $derived(sorted.filter((row) => trustForRow(row) === 'known').length)
+  const externalCount = $derived(sorted.filter((row) => trustForRow(row) !== 'known').length)
+  const watchlistCount = $derived(sorted.filter((row) => trustForRow(row) === 'watchlist').length)
+  const suppressedCount = $derived(sorted.filter((row) => trustForRow(row) === 'suppressed').length)
 
   function isSuspicious(row) {
     return (row.fail_count ?? 0) > 0 || (row.reject_count ?? 0) > 0 || (row.quarantine_count ?? 0) > 0
@@ -86,11 +112,35 @@
   }
 
   function trustBadgeClass(row) {
-    return row.is_known_source ? 'ok' : 'warn'
+    const trust = trustForRow(row)
+    if (trust === 'known') return 'ok'
+    if (trust === 'watchlist') return 'bad'
+    if (trust === 'suppressed') return 'neutral'
+    return 'warn'
   }
 
   function trustBadgeLabel(row) {
-    return row.is_known_source ? 'MailCampaigns' : 'External or unknown source'
+    const trust = trustForRow(row)
+    if (trust === 'known') return 'Known sender'
+    if (trust === 'watchlist') return 'Watchlisted source'
+    if (trust === 'suppressed') return 'Suppressed benign source'
+    return 'External or unknown source'
+  }
+
+  function updateTrust(row, trust) {
+    if (!row?.source_ip) {
+      return
+    }
+
+    onUpdateSourceTrust(row.source_ip, trust)
+  }
+
+  function inspectSource(row) {
+    if (!row) {
+      return
+    }
+
+    onInspectSource(row)
   }
 </script>
 
@@ -106,10 +156,16 @@
         All ({sorted.length})
       </button>
       <button class:active-filter={sourceFilter === 'first_party'} onclick={() => sourceFilter = 'first_party'}>
-        MailCampaigns ({firstPartyCount})
+        Known ({firstPartyCount})
       </button>
       <button class:active-filter={sourceFilter === 'external'} onclick={() => sourceFilter = 'external'}>
         External/Unknown ({externalCount})
+      </button>
+      <button class:active-filter={sourceFilter === 'watchlist'} onclick={() => sourceFilter = 'watchlist'}>
+        Watchlist ({watchlistCount})
+      </button>
+      <button class:active-filter={sourceFilter === 'suppressed'} onclick={() => sourceFilter = 'suppressed'}>
+        Suppressed ({suppressedCount})
       </button>
     </div>
     <div class="sort-row">
@@ -150,7 +206,7 @@
 
           <div class="source-meta">
             <span class="badge trust-badge {trustBadgeClass(row)}">
-              {#if row.is_known_source}
+              {#if isKnownSource(row)}
                 <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
               {/if}
               {trustBadgeLabel(row)}
@@ -162,6 +218,14 @@
             {#if isSuspicious(row)}
               <span class="warn-badge">Needs review</span>
             {/if}
+          </div>
+
+          <div class="source-actions">
+            <button class="tiny-btn" onclick={() => inspectSource(row)}>Inspect</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row, 'known')}>Mark known</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row, 'watchlist')}>Watchlist</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row, 'suppressed')}>Suppress benign</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row, 'unknown')}>Clear</button>
           </div>
         </article>
       {/each}
@@ -182,6 +246,7 @@
               <th>DMARC Passes</th>
               <th>SPF Aligned</th>
               <th>DKIM Aligned</th>
+              <th>Manage</th>
             </tr>
           </thead>
           <tbody>
@@ -195,7 +260,7 @@
                 </td>
                 <td>
                   <span class="badge trust-badge {trustBadgeClass(row)}">
-                    {#if row.is_known_source}
+                    {#if isKnownSource(row)}
                       <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
                     {/if}
                     {trustBadgeLabel(row)}
@@ -215,6 +280,15 @@
                 </td>
                 <td>
                   <span class="badge {passBadgeClass(row.dkim_aligned_count, row.total_count)}">{row.dkim_aligned_count ?? 0} / {row.total_count ?? 0}</span>
+                </td>
+                <td>
+                  <div class="manage-actions">
+                    <button class="tiny-btn" onclick={() => inspectSource(row)}>Inspect</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row, 'known')}>Known</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row, 'watchlist')}>Watch</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row, 'suppressed')}>Suppress</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row, 'unknown')}>Clear</button>
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -372,6 +446,12 @@
     gap: 0.5rem;
   }
 
+  .source-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
   .details-panel {
     margin-top: 0.95rem;
     background: #ffffff;
@@ -475,11 +555,38 @@
     color: #a16207;
   }
 
+  .badge.neutral {
+    background: #e2e8f0;
+    color: #334155;
+  }
+
   .warn-badge {
     display: inline-block;
     font-size: 0.72rem;
     color: #d97706;
     font-weight: 700;
+  }
+
+  .tiny-btn {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #f8fafc;
+    color: #1e293b;
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 620;
+    padding: 0.2rem 0.44rem;
+    white-space: nowrap;
+  }
+
+  .tiny-btn:hover {
+    background: #e2e8f0;
+  }
+
+  .manage-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.26rem;
   }
 
   .empty {

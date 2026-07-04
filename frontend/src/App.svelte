@@ -19,8 +19,14 @@
   } from './lib/api.js'
   import AttentionQueueWorkspace from './lib/workspaces/AttentionQueueWorkspace.svelte'
   import FleetOverviewWorkspace from './lib/workspaces/FleetOverviewWorkspace.svelte'
+  import {
+    defaultDateRangeState,
+    normalizeDateRangeState,
+    resolveDateRange,
+  } from './lib/dateRange.js'
 
   const DOMAIN_STORAGE_KEY = 'dmarc-hark:selected-domain'
+  const DATE_RANGE_STORAGE_KEY = 'dmarc-hark:global-date-range'
   const MAX_CONSOLE_LINES = 200
   const LIVE_REFRESH_INTERVAL_MS = 15000
   const STREAM_RECONNECT_DELAY_MS = 2000
@@ -30,6 +36,12 @@
   const DATA_STALE_AFTER_MS = 3 * 60 * 1000
   const WORKSPACE_QUERY_KEY = 'workspace'
   const DOMAIN_QUERY_KEY = 'domain'
+  const HANDOFF_FOCUS_QUERY_KEY = 'focus'
+  const HANDOFF_SOURCE_QUERY_KEY = 'source'
+  const HANDOFF_CUE_QUERY_KEY = 'cue'
+  const HANDOFF_ORIGIN_QUERY_KEY = 'origin'
+  const HANDOFF_FOCUS_VALUES = new Set(['summary', 'policy', 'sources', 'failures', 'trend', 'drilldown'])
+  const HANDOFF_ORIGIN_VALUES = new Set(['overview', 'queue', 'domain', 'alerting', 'external'])
 
   function createDataStatus() {
     return {
@@ -77,9 +89,12 @@
   ]
   const DEFAULT_WORKSPACE = 'overview'
   const WORKSPACE_IDS = new Set(WORKSPACES.map((workspace) => workspace.id))
+  const DATE_RANGE_WORKSPACE_IDS = new Set(['overview', 'queue', 'domain'])
 
   let domains = $state([])
   let selectedDomain = $state('')
+  let domainHandoff = $state(null)
+  let dateRangeState = $state(defaultDateRangeState())
   let overview = $state({ totals: {}, domains: [] })
   let overviewLoading = $state(false)
   let overviewError = $state(null)
@@ -126,6 +141,7 @@
   let ingestConsoleBody = null
   let preferredDomain = ''
   let lastLoadedDomain = ''
+  let lastLoadedDomainRangeKey = ''
   let liveRefreshBusy = false
   let lastLiveRefreshAt = 0
   let lastStreamRefreshAt = 0
@@ -144,6 +160,56 @@
   const activeWorkspaceMeta = $derived(
     WORKSPACES.find((workspace) => workspace.id === activeWorkspace) ?? WORKSPACES[0]
   )
+  const showGlobalDateRangeControls = $derived(DATE_RANGE_WORKSPACE_IDS.has(activeWorkspace))
+
+  const resolvedDateRange = $derived(resolveDateRange(dateRangeState))
+  const domainDateRangeKey = $derived(
+    resolvedDateRange.valid
+      ? `${resolvedDateRange.startTs}:${resolvedDateRange.endTs}`
+      : 'invalid'
+  )
+
+  function getDomainRequestRange() {
+    if (!resolvedDateRange.valid) {
+      return {}
+    }
+
+    return {
+      startTs: Number.isInteger(resolvedDateRange.startTs) ? resolvedDateRange.startTs : undefined,
+      endTs: Number.isInteger(resolvedDateRange.endTs) ? resolvedDateRange.endTs : undefined
+    }
+  }
+
+  function saveDateRangeState() {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    window.localStorage.setItem(DATE_RANGE_STORAGE_KEY, JSON.stringify(dateRangeState))
+  }
+
+  function setDateRangePreset(preset) {
+    const normalized = normalizeDateRangeState({
+      ...dateRangeState,
+      preset,
+    })
+    dateRangeState = normalized
+    saveDateRangeState()
+  }
+
+  function setCustomDateRangeValue(field, value) {
+    if (field !== 'customStart' && field !== 'customEnd') {
+      return
+    }
+
+    const normalized = normalizeDateRangeState({
+      ...dateRangeState,
+      preset: 'custom',
+      [field]: value,
+    })
+    dateRangeState = normalized
+    saveDateRangeState()
+  }
 
   function setDomainDataStatus(section, updates) {
     const current = domainDataStatus[section]
@@ -262,36 +328,82 @@
     return WORKSPACE_IDS.has(workspaceId) ? workspaceId : DEFAULT_WORKSPACE
   }
 
+  function normalizeDomainHandoff(value, domainFallback = '') {
+    if (!value || typeof value !== 'object') {
+      return null
+    }
+
+    const domainCandidate = typeof value.domain === 'string' ? value.domain.trim() : ''
+    const fallbackDomain = typeof domainFallback === 'string' ? domainFallback.trim() : ''
+    const domain = domainCandidate || fallbackDomain
+    if (!domain) {
+      return null
+    }
+
+    const focusCandidate = String(value.focus ?? '').trim().toLowerCase()
+    const focus = HANDOFF_FOCUS_VALUES.has(focusCandidate) ? focusCandidate : 'summary'
+
+    const sourceCandidate = value.sourceIp ?? value.source_ip
+    const sourceIp = typeof sourceCandidate === 'string' ? sourceCandidate.trim().slice(0, 120) : ''
+
+    const cue = typeof value.cue === 'string'
+      ? value.cue.trim().slice(0, 500)
+      : ''
+
+    const originCandidate = String(value.origin ?? '').trim().toLowerCase()
+    const origin = HANDOFF_ORIGIN_VALUES.has(originCandidate) ? originCandidate : 'external'
+
+    return {
+      domain,
+      focus,
+      sourceIp: sourceIp || null,
+      cue,
+      origin,
+    }
+  }
+
   function readWorkspaceStateFromUrl() {
     if (typeof window === 'undefined') {
-      return { workspace: DEFAULT_WORKSPACE, domain: '' }
+      return { workspace: DEFAULT_WORKSPACE, domain: '', handoff: null }
     }
 
     const params = new URLSearchParams(window.location.search)
+    const domain = (params.get(DOMAIN_QUERY_KEY) ?? '').trim()
+
     return {
       workspace: normalizeWorkspace(params.get(WORKSPACE_QUERY_KEY) ?? DEFAULT_WORKSPACE),
-      domain: (params.get(DOMAIN_QUERY_KEY) ?? '').trim()
+      domain,
+      handoff: normalizeDomainHandoff({
+        focus: params.get(HANDOFF_FOCUS_QUERY_KEY),
+        sourceIp: params.get(HANDOFF_SOURCE_QUERY_KEY),
+        cue: params.get(HANDOFF_CUE_QUERY_KEY),
+        origin: params.get(HANDOFF_ORIGIN_QUERY_KEY),
+      }, domain),
     }
   }
 
   function applyWorkspaceStateFromUrl() {
-    const { workspace, domain } = readWorkspaceStateFromUrl()
+    const { workspace, domain, handoff } = readWorkspaceStateFromUrl()
     activeWorkspace = workspace
 
+    const domainScopedHandoff = workspace === 'domain' ? handoff : null
+
     if (!domain) {
+      domainHandoff = domainScopedHandoff
       return
     }
 
     preferredDomain = domain
     if (domains.includes(domain)) {
-      setSelectedDomain(domain)
+      setSelectedDomain(domain, { handoff: domainScopedHandoff })
       return
     }
 
     selectedDomain = domain
+    domainHandoff = domainScopedHandoff
   }
 
-  function syncUrlState(workspace, domain) {
+  function syncUrlState(workspace, domain, handoff) {
     if (typeof window === 'undefined' || !urlSyncReady) {
       return
     }
@@ -303,6 +415,32 @@
       params.set(DOMAIN_QUERY_KEY, domain)
     } else {
       params.delete(DOMAIN_QUERY_KEY)
+    }
+
+    const normalizedHandoff = workspace === 'domain' && domain
+      ? normalizeDomainHandoff(handoff, domain)
+      : null
+
+    if (normalizedHandoff) {
+      params.set(HANDOFF_FOCUS_QUERY_KEY, normalizedHandoff.focus)
+      params.set(HANDOFF_ORIGIN_QUERY_KEY, normalizedHandoff.origin)
+
+      if (normalizedHandoff.sourceIp) {
+        params.set(HANDOFF_SOURCE_QUERY_KEY, normalizedHandoff.sourceIp)
+      } else {
+        params.delete(HANDOFF_SOURCE_QUERY_KEY)
+      }
+
+      if (normalizedHandoff.cue) {
+        params.set(HANDOFF_CUE_QUERY_KEY, normalizedHandoff.cue)
+      } else {
+        params.delete(HANDOFF_CUE_QUERY_KEY)
+      }
+    } else {
+      params.delete(HANDOFF_FOCUS_QUERY_KEY)
+      params.delete(HANDOFF_SOURCE_QUERY_KEY)
+      params.delete(HANDOFF_CUE_QUERY_KEY)
+      params.delete(HANDOFF_ORIGIN_QUERY_KEY)
     }
 
     const nextQuery = params.toString()
@@ -345,8 +483,19 @@
       window.addEventListener('keydown', keydownListener)
 
       preferredDomain = window.localStorage.getItem(DOMAIN_STORAGE_KEY) ?? ''
+
+      const storedDateRangeState = window.localStorage.getItem(DATE_RANGE_STORAGE_KEY)
+      if (storedDateRangeState) {
+        try {
+          dateRangeState = normalizeDateRangeState(JSON.parse(storedDateRangeState))
+        } catch {
+          dateRangeState = defaultDateRangeState()
+        }
+      }
+
       const initialUrlState = readWorkspaceStateFromUrl()
       activeWorkspace = initialUrlState.workspace
+      domainHandoff = initialUrlState.workspace === 'domain' ? initialUrlState.handoff : null
       if (initialUrlState.domain) {
         preferredDomain = initialUrlState.domain
       }
@@ -368,6 +517,7 @@
     await Promise.all([loadDomains(), loadOverview(), loadIngestState({ refreshData: false })])
     if (activeWorkspace === 'domain' && selectedDomain) {
       lastLoadedDomain = selectedDomain
+      lastLoadedDomainRangeKey = domainDateRangeKey
       await loadDomainData(selectedDomain)
     } else if (activeWorkspace === 'alerting') {
       await loadAlertingData()
@@ -376,7 +526,7 @@
     connectIngestStream()
     refreshIngestPolling()
     urlSyncReady = true
-    syncUrlState(activeWorkspace, selectedDomain)
+    syncUrlState(activeWorkspace, selectedDomain, domainHandoff)
     scheduleWorkspacePreload()
   })
 
@@ -883,19 +1033,32 @@
     }
   }
 
-  function setSelectedDomain(domain, { persist = true } = {}) {
-    selectedDomain = domain
-    preferredDomain = domain
+  function setSelectedDomain(domain, { persist = true, handoff = undefined } = {}) {
+    const nextDomain = typeof domain === 'string' ? domain.trim() : ''
+    selectedDomain = nextDomain
+    preferredDomain = nextDomain
+
+    if (handoff !== undefined) {
+      domainHandoff = nextDomain ? normalizeDomainHandoff(handoff, nextDomain) : null
+    } else if (domainHandoff && domainHandoff.domain !== nextDomain) {
+      domainHandoff = null
+    }
 
     if (persist && typeof window !== 'undefined') {
-      window.localStorage.setItem(DOMAIN_STORAGE_KEY, domain)
+      if (nextDomain) {
+        window.localStorage.setItem(DOMAIN_STORAGE_KEY, nextDomain)
+      } else {
+        window.localStorage.removeItem(DOMAIN_STORAGE_KEY)
+      }
     }
   }
 
   function clearSelectedDomain() {
     selectedDomain = ''
     preferredDomain = ''
+    domainHandoff = null
     lastLoadedDomain = ''
+    lastLoadedDomainRangeKey = ''
     resetDomainDataStatus()
 
     if (typeof window !== 'undefined') {
@@ -909,7 +1072,7 @@
     }
 
     try {
-      const payload = await getDomainSummary(domain)
+      const payload = await getDomainSummary(domain, getDomainRequestRange())
       summary = payload ?? null
       setDomainDataStatus('summary', { error: null, lastUpdatedAt: Date.now() })
       return true
@@ -935,7 +1098,7 @@
     }
 
     try {
-      const payload = await getDomainSources(domain)
+      const payload = await getDomainSources(domain, getDomainRequestRange())
       sources = payload?.sources ?? payload ?? []
       setDomainDataStatus('sources', { error: null, lastUpdatedAt: Date.now() })
       return true
@@ -957,7 +1120,7 @@
     }
 
     try {
-      const payload = await getDomainFailures(domain)
+      const payload = await getDomainFailures(domain, getDomainRequestRange())
       failures = payload?.failures ?? payload ?? []
       setDomainDataStatus('failures', { error: null, lastUpdatedAt: Date.now() })
       return true
@@ -979,7 +1142,7 @@
     }
 
     try {
-      const payload = await getDomainTrend(domain)
+      const payload = await getDomainTrend(domain, getDomainRequestRange())
       trend = payload?.trend ?? payload ?? []
       setDomainDataStatus('trend', { error: null, lastUpdatedAt: Date.now() })
       return true
@@ -1081,8 +1244,11 @@
   }
 
   $effect(() => {
+    const rangeKey = domainDateRangeKey
+
     if (activeWorkspace !== 'domain') {
       lastLoadedDomain = ''
+      lastLoadedDomainRangeKey = ''
       return
     }
 
@@ -1090,7 +1256,7 @@
       return
     }
 
-    if (selectedDomain === lastLoadedDomain) {
+    if (selectedDomain === lastLoadedDomain && rangeKey === lastLoadedDomainRangeKey) {
       return
     }
 
@@ -1099,6 +1265,7 @@
     }
 
     lastLoadedDomain = selectedDomain
+    lastLoadedDomainRangeKey = rangeKey
     setSelectedDomain(selectedDomain)
     loadDomainData(selectedDomain)
   })
@@ -1106,7 +1273,8 @@
   $effect(() => {
     const workspace = activeWorkspace
     const domain = selectedDomain
-    syncUrlState(workspace, domain)
+    const handoff = domainHandoff
+    syncUrlState(workspace, domain, handoff)
   })
 
   $effect(() => {
@@ -1281,12 +1449,19 @@
   }
 
   function openWorkspace(workspaceId) {
-    activeWorkspace = normalizeWorkspace(workspaceId)
+    const nextWorkspace = normalizeWorkspace(workspaceId)
+    activeWorkspace = nextWorkspace
+
+    if (nextWorkspace !== 'domain') {
+      domainHandoff = null
+    }
   }
 
-  function openDomainWorkspace(domain) {
+  function openDomainWorkspace(domain, handoff = null) {
     if (domain) {
-      setSelectedDomain(domain)
+      setSelectedDomain(domain, { handoff })
+    } else {
+      domainHandoff = normalizeDomainHandoff(handoff, selectedDomain)
     }
 
     activeWorkspace = 'domain'
@@ -1359,6 +1534,63 @@
         <p class="workspace-eyebrow">{activeWorkspaceMeta.label}</p>
         <h1>{activeWorkspaceMeta.heading}</h1>
         <p class="workspace-header-copy">{activeWorkspaceMeta.description}</p>
+
+        {#if showGlobalDateRangeControls}
+          <div class="date-range-controls" aria-label="Global date range">
+            <div class="preset-buttons" role="group" aria-label="Date range presets">
+              <button
+                class="range-btn"
+                class:active-range={dateRangeState.preset === '7d'}
+                onclick={() => setDateRangePreset('7d')}
+              >
+                7d
+              </button>
+              <button
+                class="range-btn"
+                class:active-range={dateRangeState.preset === '30d'}
+                onclick={() => setDateRangePreset('30d')}
+              >
+                30d
+              </button>
+              <button
+                class="range-btn"
+                class:active-range={dateRangeState.preset === 'custom'}
+                onclick={() => setDateRangePreset('custom')}
+              >
+                Custom
+              </button>
+            </div>
+
+            {#if dateRangeState.preset === 'custom'}
+              <div class="custom-range-fields">
+                <label>
+                  <span>Start</span>
+                  <input
+                    type="date"
+                    value={dateRangeState.customStart}
+                    onchange={(event) => setCustomDateRangeValue('customStart', event.currentTarget.value)}
+                  />
+                </label>
+                <label>
+                  <span>End</span>
+                  <input
+                    type="date"
+                    value={dateRangeState.customEnd}
+                    onchange={(event) => setCustomDateRangeValue('customEnd', event.currentTarget.value)}
+                  />
+                </label>
+              </div>
+            {/if}
+
+            <p class="range-meta">
+              {#if resolvedDateRange.valid}
+                Showing {resolvedDateRange.label}
+              {:else}
+                Invalid custom range
+              {/if}
+            </p>
+          </div>
+        {/if}
       </div>
       <div class="workspace-header-status">
         <span class:live-pill={ingestRunning} class="status-pill idle-pill">
@@ -1429,8 +1661,9 @@
           lastUpdatedAt={overviewLastUpdatedAt}
           staleAfterMs={DATA_STALE_AFTER_MS}
           {selectedDomain}
+          dateRange={resolvedDateRange}
           onRetryOverview={handleRetryOverview}
-          onSelectDomain={(domain) => openDomainWorkspace(domain)}
+          onSelectDomain={(domain, handoff) => openDomainWorkspace(domain, handoff)}
         />
       {/if}
 
@@ -1442,8 +1675,9 @@
           lastUpdatedAt={overviewLastUpdatedAt}
           staleAfterMs={DATA_STALE_AFTER_MS}
           {selectedDomain}
+          dateRange={resolvedDateRange}
           onRetryOverview={handleRetryOverview}
-          onSelectDomain={(domain) => openDomainWorkspace(domain)}
+          onSelectDomain={(domain, handoff) => openDomainWorkspace(domain, handoff)}
         />
       {/if}
 
@@ -1458,12 +1692,14 @@
             {failures}
             {trend}
             {domainDataStatus}
+            handoff={domainHandoff}
             staleAfterMs={DATA_STALE_AFTER_MS}
+            dateRange={resolvedDateRange}
             onRetrySummary={() => retryDomainDataSection('summary')}
             onRetrySources={() => retryDomainDataSection('sources')}
             onRetryFailures={() => retryDomainDataSection('failures')}
             onRetryTrend={() => retryDomainDataSection('trend')}
-            onSelectDomain={(domain) => setSelectedDomain(domain)}
+            onSelectDomain={(domain) => setSelectedDomain(domain, { handoff: null })}
           />
         {:else}
           <div class="workspace-loading">Loading domain workspace...</div>
@@ -1728,6 +1964,71 @@
     font-size: 0.91rem;
     max-width: 72ch;
     line-height: 1.45;
+  }
+
+  .date-range-controls {
+    margin-top: 0.65rem;
+    display: grid;
+    gap: 0.45rem;
+  }
+
+  .preset-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .range-btn {
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    background: #ffffff;
+    color: #334155;
+    cursor: pointer;
+    font-size: 0.76rem;
+    font-weight: 680;
+    letter-spacing: 0.03em;
+    padding: 0.26rem 0.64rem;
+  }
+
+  .range-btn.active-range {
+    background: #e0f2fe;
+    border-color: #7dd3fc;
+    color: #075985;
+  }
+
+  .custom-range-fields {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .custom-range-fields label {
+    display: grid;
+    gap: 0.15rem;
+  }
+
+  .custom-range-fields span {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-weight: 700;
+    color: #64748b;
+  }
+
+  .custom-range-fields input[type='date'] {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 0.8rem;
+    padding: 0.32rem 0.42rem;
+  }
+
+  .range-meta {
+    color: #475569;
+    font-size: 0.78rem;
+    font-weight: 600;
   }
 
   .workspace-header-status {
@@ -2176,6 +2477,11 @@
 
     .workspace-header-copy {
       font-size: 0.84rem;
+    }
+
+    .custom-range-fields {
+      flex-direction: column;
+      align-items: stretch;
     }
 
     .console-toolbar {

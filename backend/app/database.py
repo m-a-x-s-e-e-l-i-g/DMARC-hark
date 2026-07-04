@@ -55,6 +55,80 @@ def upsert_alerting_settings(conn, data):
     return _module_for_connection(conn).upsert_alerting_settings(conn, data)
 
 
+def get_queue_workflow(conn):
+    return _module_for_connection(conn).get_queue_workflow(conn)
+
+
+def upsert_queue_workflow_entry(conn, domain, data):
+    return _module_for_connection(conn).upsert_queue_workflow_entry(conn, domain, data)
+
+
+def delete_queue_workflow_entry(conn, domain, updated_by=None):
+    return _module_for_connection(conn).delete_queue_workflow_entry(conn, domain, updated_by=updated_by)
+
+
+def get_domain_investigation_checklists(conn):
+    return _module_for_connection(conn).get_domain_investigation_checklists(conn)
+
+
+def upsert_domain_investigation_checklist(conn, domain, state, updated_by=None):
+    return _module_for_connection(conn).upsert_domain_investigation_checklist(
+        conn,
+        domain,
+        state,
+        updated_by=updated_by,
+    )
+
+
+def delete_domain_investigation_checklist(conn, domain, updated_by=None):
+    return _module_for_connection(conn).delete_domain_investigation_checklist(
+        conn,
+        domain,
+        updated_by=updated_by,
+    )
+
+
+def get_source_trust_overrides(conn):
+    return _module_for_connection(conn).get_source_trust_overrides(conn)
+
+
+def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
+    return _module_for_connection(conn).upsert_source_trust_override(
+        conn,
+        source_ip,
+        trust,
+        updated_by=updated_by,
+    )
+
+
+def delete_source_trust_override(conn, source_ip, updated_by=None):
+    return _module_for_connection(conn).delete_source_trust_override(conn, source_ip, updated_by=updated_by)
+
+
+def get_alerting_domain_overrides(conn):
+    return _module_for_connection(conn).get_alerting_domain_overrides(conn)
+
+
+def upsert_alerting_domain_override(conn, domain, data):
+    return _module_for_connection(conn).upsert_alerting_domain_override(conn, domain, data)
+
+
+def delete_alerting_domain_override(conn, domain, updated_by=None):
+    return _module_for_connection(conn).delete_alerting_domain_override(conn, domain, updated_by=updated_by)
+
+
+def get_alert_delivery_events(conn, limit=250, outcome=None):
+    return _module_for_connection(conn).get_alert_delivery_events(conn, limit=limit, outcome=outcome)
+
+
+def append_alert_delivery_events(conn, entries):
+    return _module_for_connection(conn).append_alert_delivery_events(conn, entries)
+
+
+def clear_alert_delivery_events(conn):
+    return _module_for_connection(conn).clear_alert_delivery_events(conn)
+
+
 def get_domain_daily_metrics(conn, lookback_days=120):
     return _module_for_connection(conn).get_domain_daily_metrics(conn, lookback_days=lookback_days)
 
@@ -71,24 +145,29 @@ def get_overview_rows(conn):
     return _module_for_connection(conn).get_overview_rows(conn)
 
 
-def get_domain_summary(conn, domain):
-    return _module_for_connection(conn).get_domain_summary(conn, domain)
+def get_domain_summary(conn, domain, start_ts=None, end_ts=None):
+    return _module_for_connection(conn).get_domain_summary(conn, domain, start_ts=start_ts, end_ts=end_ts)
 
 
-def get_domain_sources(conn, domain):
-    return _module_for_connection(conn).get_domain_sources(conn, domain)
+def get_domain_sources(conn, domain, start_ts=None, end_ts=None):
+    return _module_for_connection(conn).get_domain_sources(conn, domain, start_ts=start_ts, end_ts=end_ts)
 
 
-def get_domain_failures(conn, domain):
-    return _module_for_connection(conn).get_domain_failures(conn, domain)
+def get_domain_failures(conn, domain, start_ts=None, end_ts=None):
+    return _module_for_connection(conn).get_domain_failures(conn, domain, start_ts=start_ts, end_ts=end_ts)
 
 
-def get_failure_trend(conn, domain):
-    return _module_for_connection(conn).get_failure_trend(conn, domain)
+def get_failure_trend(conn, domain, start_ts=None, end_ts=None):
+    return _module_for_connection(conn).get_failure_trend(conn, domain, start_ts=start_ts, end_ts=end_ts)
 
 
-def get_latest_report_metadata(conn, domain):
-    return _module_for_connection(conn).get_latest_report_metadata(conn, domain)
+def get_latest_report_metadata(conn, domain, start_ts=None, end_ts=None):
+    return _module_for_connection(conn).get_latest_report_metadata(
+        conn,
+        domain,
+        start_ts=start_ts,
+        end_ts=end_ts,
+    )
 
 
 def get_ip_geo_cache(conn, source_ip):

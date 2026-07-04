@@ -1,5 +1,10 @@
 <script>
-  let { failures } = $props()
+  let {
+    failures,
+    sourceTrustOverrides = {},
+    onUpdateSourceTrust = () => {},
+    onInspectSource = () => {},
+  } = $props()
 
   const sorted = $derived(
     failures
@@ -25,6 +30,53 @@
     if (disp === 'reject') return 'reject'
     if (disp === 'quarantine') return 'quarantine'
     return ''
+  }
+
+  function trustForSource(sourceIp) {
+    if (!sourceIp) {
+      return 'unknown'
+    }
+
+    const override = sourceTrustOverrides?.[sourceIp]
+    return override?.trust ?? 'unknown'
+  }
+
+  function trustClass(sourceIp) {
+    const trust = trustForSource(sourceIp)
+    if (trust === 'known') return 'ok'
+    if (trust === 'watchlist') return 'warn'
+    if (trust === 'suppressed') return 'neutral'
+    return 'bad'
+  }
+
+  function trustLabel(sourceIp) {
+    const trust = trustForSource(sourceIp)
+    if (trust === 'known') return 'Known sender'
+    if (trust === 'watchlist') return 'Watchlisted source'
+    if (trust === 'suppressed') return 'Suppressed benign source'
+    return 'Unknown source'
+  }
+
+  function updateTrust(sourceIp, trust) {
+    if (!sourceIp) {
+      return
+    }
+
+    onUpdateSourceTrust(sourceIp, trust)
+  }
+
+  function inspectSource(row) {
+    if (!row) {
+      return
+    }
+
+    onInspectSource({
+      source_ip: row.source_ip,
+      header_from: row.header_from,
+      envelope_from: row.envelope_from,
+      total_count: row.count,
+      fail_count: row.count,
+    })
   }
 </script>
 
@@ -60,10 +112,19 @@
 
           <div class="failure-meta">
             <span class="badge {dispositionClass(row.disposition)}">{row.disposition ?? '—'}</span>
+            <span class="badge {trustClass(row.source_ip)}">{trustLabel(row.source_ip)}</span>
             <span class="badge {row.spf_result === 'pass' ? 'ok' : 'bad'}">SPF auth {row.spf_result ?? '—'}</span>
             <span class="badge {row.spf_alignment === 'pass' ? 'ok' : 'bad'}">SPF aligned {row.spf_alignment ?? '—'}</span>
             <span class="badge {row.dkim_result === 'pass' ? 'ok' : 'bad'}">DKIM auth {row.dkim_result ?? '—'}</span>
             <span class="badge {row.dkim_alignment === 'pass' ? 'ok' : 'bad'}">DKIM aligned {row.dkim_alignment ?? '—'}</span>
+          </div>
+
+          <div class="failure-actions">
+            <button class="tiny-btn" onclick={() => inspectSource(row)}>Inspect source</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'known')}>Mark known</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'watchlist')}>Watchlist</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'suppressed')}>Suppress benign</button>
+            <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'unknown')}>Clear</button>
           </div>
 
           {#if row.override_reason_comment}
@@ -102,6 +163,7 @@
               <th>DKIM Domain</th>
               <th>DKIM Selector</th>
               <th>Reason</th>
+              <th>Manage</th>
             </tr>
           </thead>
           <tbody>
@@ -131,6 +193,15 @@
                 <td>{row.dkim_domain ?? '—'}</td>
                 <td>{row.dkim_selector ?? '—'}</td>
                 <td>{row.override_reason_type ?? '—'}</td>
+                <td>
+                  <div class="manage-actions">
+                    <button class="tiny-btn" onclick={() => inspectSource(row)}>Inspect</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'known')}>Known</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'watchlist')}>Watch</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'suppressed')}>Suppress</button>
+                    <button class="tiny-btn" onclick={() => updateTrust(row.source_ip, 'unknown')}>Clear</button>
+                  </div>
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -239,6 +310,12 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
+  }
+
+  .failure-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.34rem;
   }
 
   .reason-note {
@@ -356,6 +433,38 @@
   .badge.bad {
     background: #fee2e2;
     color: #b91c1c;
+  }
+
+  .badge.warn {
+    background: #fef9c3;
+    color: #a16207;
+  }
+
+  .badge.neutral {
+    background: #e2e8f0;
+    color: #334155;
+  }
+
+  .tiny-btn {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #f8fafc;
+    color: #1e293b;
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 620;
+    padding: 0.2rem 0.44rem;
+    white-space: nowrap;
+  }
+
+  .tiny-btn:hover {
+    background: #e2e8f0;
+  }
+
+  .manage-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.26rem;
   }
 
   .empty {

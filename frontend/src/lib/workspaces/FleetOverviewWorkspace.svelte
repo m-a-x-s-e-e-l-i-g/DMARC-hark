@@ -8,6 +8,7 @@
     lastUpdatedAt = null,
     staleAfterMs = 3 * 60 * 1000,
     selectedDomain = '',
+    dateRange = null,
     onRetryOverview = () => {},
     onSelectDomain = () => {}
   } = $props()
@@ -31,8 +32,9 @@
     {lastUpdatedAt}
     {staleAfterMs}
     {selectedDomain}
+    {dateRange}
     {onRetryOverview}
-    onSelectDomain={(domain) => onSelectDomain(domain)}
+    onSelectDomain={(domain, handoff) => onSelectDomain(domain, handoff)}
   />
 </section>
 

@@ -13,17 +13,32 @@ export const getDomains = () => request('/domains')
 
 export const getOverview = () => request('/overview')
 
-export const getDomainSummary = (domain) =>
-  request(`/domain/${encodeURIComponent(domain)}/summary`)
+function buildDomainRangeQuery({ startTs, endTs } = {}) {
+  const params = new URLSearchParams()
 
-export const getDomainSources = (domain) =>
-  request(`/domain/${encodeURIComponent(domain)}/sources`)
+  if (Number.isInteger(startTs)) {
+    params.set('start_ts', String(startTs))
+  }
 
-export const getDomainFailures = (domain) =>
-  request(`/domain/${encodeURIComponent(domain)}/failures`)
+  if (Number.isInteger(endTs)) {
+    params.set('end_ts', String(endTs))
+  }
 
-export const getDomainTrend = (domain) =>
-  request(`/domain/${encodeURIComponent(domain)}/trend`)
+  const query = params.toString()
+  return query ? `?${query}` : ''
+}
+
+export const getDomainSummary = (domain, rangeOptions = {}) =>
+  request(`/domain/${encodeURIComponent(domain)}/summary${buildDomainRangeQuery(rangeOptions)}`)
+
+export const getDomainSources = (domain, rangeOptions = {}) =>
+  request(`/domain/${encodeURIComponent(domain)}/sources${buildDomainRangeQuery(rangeOptions)}`)
+
+export const getDomainFailures = (domain, rangeOptions = {}) =>
+  request(`/domain/${encodeURIComponent(domain)}/failures${buildDomainRangeQuery(rangeOptions)}`)
+
+export const getDomainTrend = (domain, rangeOptions = {}) =>
+  request(`/domain/${encodeURIComponent(domain)}/trend${buildDomainRangeQuery(rangeOptions)}`)
 
 export const getAlertingSettings = () =>
   request('/alerting/settings')
@@ -49,6 +64,152 @@ export const getAlertingInsights = ({ domain, lookbackDays } = {}) => {
   const query = params.toString()
   return request(`/alerting/insights${query ? `?${query}` : ''}`)
 }
+
+export const getQueueWorkflow = () =>
+  request('/queue/workflow')
+
+export const saveQueueWorkflowEntry = ({ domain, owner, status, notes, snoozedUntil, updatedBy } = {}) =>
+  request('/queue/workflow', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      owner,
+      status,
+      notes,
+      snoozed_until: snoozedUntil,
+      updated_by: updatedBy,
+    })
+  })
+
+export const deleteQueueWorkflowEntry = ({ domain, updatedBy } = {}) =>
+  request('/queue/workflow', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      updated_by: updatedBy,
+    })
+  })
+
+export const getDomainChecklists = ({ domain } = {}) => {
+  const params = new URLSearchParams()
+
+  if (domain) {
+    params.set('domain', String(domain))
+  }
+
+  const query = params.toString()
+  return request(`/domain/checklist${query ? `?${query}` : ''}`)
+}
+
+export const saveDomainChecklist = ({ domain, state, updatedBy } = {}) =>
+  request('/domain/checklist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      state,
+      updated_by: updatedBy,
+    })
+  })
+
+export const deleteDomainChecklist = ({ domain, updatedBy } = {}) =>
+  request('/domain/checklist', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      updated_by: updatedBy,
+    })
+  })
+
+export const getSourceTrustOverrides = () =>
+  request('/source-trust')
+
+export const saveSourceTrustOverride = ({ sourceIp, trust, updatedBy } = {}) =>
+  request('/source-trust', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_ip: sourceIp,
+      trust,
+      updated_by: updatedBy,
+    })
+  })
+
+export const deleteSourceTrustOverride = ({ sourceIp, updatedBy } = {}) =>
+  request('/source-trust', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_ip: sourceIp,
+      updated_by: updatedBy,
+    })
+  })
+
+export const getAlertingDomainOverrides = () =>
+  request('/alerting/overrides')
+
+export const saveAlertingDomainOverride = ({
+  domain,
+  mode,
+  minAnomalyScore,
+  minIncidentProbability,
+  quietHoursEnabled,
+  quietStartHour,
+  quietEndHour,
+  updatedBy,
+} = {}) =>
+  request('/alerting/overrides', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      mode,
+      min_anomaly_score: minAnomalyScore,
+      min_incident_probability: minIncidentProbability,
+      quiet_hours_enabled: quietHoursEnabled,
+      quiet_start_hour: quietStartHour,
+      quiet_end_hour: quietEndHour,
+      updated_by: updatedBy,
+    })
+  })
+
+export const deleteAlertingDomainOverride = ({ domain, updatedBy } = {}) =>
+  request('/alerting/overrides', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      domain,
+      updated_by: updatedBy,
+    })
+  })
+
+export const getAlertHistory = ({ limit, outcome } = {}) => {
+  const params = new URLSearchParams()
+
+  if (Number.isInteger(limit)) {
+    params.set('limit', String(limit))
+  }
+
+  if (outcome) {
+    params.set('outcome', String(outcome))
+  }
+
+  const query = params.toString()
+  return request(`/alerting/history${query ? `?${query}` : ''}`)
+}
+
+export const appendAlertHistoryEntries = (entries = []) =>
+  request('/alerting/history', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries })
+  })
+
+export const clearAlertHistory = () =>
+  request('/alerting/history', { method: 'DELETE' })
 
 export const triggerIngest = () =>
   request('/ingest', { method: 'POST' })

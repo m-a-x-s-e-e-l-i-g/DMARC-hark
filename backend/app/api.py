@@ -13,12 +13,23 @@ from urllib.error import URLError, HTTPError
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from app.database import (
+    append_alert_delivery_events,
+    clear_alert_delivery_events,
     create_ingest_event,
     create_ingest_run,
+    delete_alerting_domain_override,
+    delete_domain_investigation_checklist,
+    delete_queue_workflow_entry,
+    delete_source_trust_override,
     get_db,
     get_all_domains,
+    get_alert_delivery_events,
+    get_alerting_domain_overrides,
     get_alerting_settings,
+    get_domain_investigation_checklists,
     upsert_alerting_settings,
+    get_queue_workflow,
+    get_source_trust_overrides,
     get_domain_daily_metrics,
     get_domain_source_signatures,
     get_database_size_bytes,
@@ -35,7 +46,11 @@ from app.database import (
     get_latest_report_metadata,
     get_running_ingest_run,
     reset_database,
+    upsert_alerting_domain_override,
+    upsert_domain_investigation_checklist,
     upsert_ip_geo_cache,
+    upsert_queue_workflow_entry,
+    upsert_source_trust_override,
     update_ingest_run,
 )
 from app.ingest import is_ingest_running, request_ingest_stop, start_ingest_job
@@ -176,6 +191,211 @@ def _normalize_alerting_settings_payload(payload):
     }
 
 
+def _normalize_operator(value):
+    if not isinstance(value, str):
+        return None
+
+    normalized = value.strip()
+    if not normalized:
+        return None
+
+    return normalized[:120]
+
+
+def _request_operator():
+    return _normalize_operator(
+        request.headers.get("X-Operator")
+        or request.headers.get("X-User")
+        or ""
+    )
+
+
+def _normalize_queue_status(value):
+    status = str(value or "new").strip().lower()
+    return status if status in {"new", "in_progress", "resolved"} else "new"
+
+
+def _normalize_queue_workflow_payload(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    snoozed_until = payload.get("snoozed_until")
+
+    if isinstance(snoozed_until, str):
+        snoozed_until = snoozed_until.strip() or None
+    else:
+        snoozed_until = None
+
+    owner = payload.get("owner")
+    owner = str(owner).strip()[:160] if owner is not None else ""
+
+    notes = payload.get("notes")
+    notes = str(notes).strip()[:4000] if notes is not None else ""
+
+    return {
+        "owner": owner,
+        "status": _normalize_queue_status(payload.get("status")),
+        "notes": notes,
+        "snoozed_until": snoozed_until,
+    }
+
+
+def _normalize_checklist_focus(value):
+    focus = str(value or "summary").strip().lower()
+    allowed = {"summary", "policy", "sources", "failures", "trend", "drilldown"}
+    return focus if focus in allowed else "summary"
+
+
+def _normalize_domain_checklist_payload(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    raw_state = payload.get("state") if isinstance(payload.get("state"), dict) else {}
+
+    raw_steps = raw_state.get("steps")
+    if not isinstance(raw_steps, list):
+        raw_steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
+
+    steps = []
+    for index, item in enumerate(raw_steps):
+        if not isinstance(item, dict):
+            continue
+
+        step_id = str(item.get("id") or f"step_{index + 1}").strip().lower()
+        step_id = re.sub(r"[^a-z0-9_-]", "_", step_id)[:80] or f"step_{index + 1}"
+
+        label = str(item.get("label") or item.get("title") or step_id).strip()[:180]
+        note = str(item.get("note") or "").strip()[:1200]
+
+        steps.append({
+            "id": step_id,
+            "label": label,
+            "done": _coerce_bool(item.get("done"), False),
+            "note": note,
+        })
+
+    summary_note_raw = raw_state.get("summary_note")
+    if summary_note_raw is None:
+        summary_note_raw = payload.get("summary_note")
+    summary_note = str(summary_note_raw or "").strip()[:4000]
+
+    focus_raw = raw_state.get("focus")
+    if focus_raw is None:
+        focus_raw = payload.get("focus")
+    focus = _normalize_checklist_focus(focus_raw)
+
+    source_ip_raw = raw_state.get("source_ip")
+    if source_ip_raw is None:
+        source_ip_raw = payload.get("source_ip")
+    source_ip = str(source_ip_raw).strip()[:120] if source_ip_raw is not None else None
+    if not source_ip:
+        source_ip = None
+
+    cue_raw = raw_state.get("cue")
+    if cue_raw is None:
+        cue_raw = payload.get("cue")
+    cue = str(cue_raw or "").strip()[:500]
+
+    return {
+        "steps": steps,
+        "summary_note": summary_note,
+        "focus": focus,
+        "source_ip": source_ip,
+        "cue": cue,
+    }
+
+
+def _normalize_source_trust(value):
+    trust = str(value or "unknown").strip().lower()
+    allowed = {"known", "watchlist", "suppressed", "unknown"}
+    return trust if trust in allowed else "unknown"
+
+
+def _normalize_alerting_override_payload(payload):
+    payload = payload if isinstance(payload, dict) else {}
+
+    mode = str(payload.get("mode") or "inherit").strip().lower()
+    if mode not in {"inherit", "force_on", "force_off"}:
+        mode = "inherit"
+
+    min_anomaly_score = payload.get("min_anomaly_score")
+    try:
+        min_anomaly_score = float(min_anomaly_score) if min_anomaly_score is not None else None
+    except (TypeError, ValueError):
+        min_anomaly_score = None
+
+    if min_anomaly_score is not None:
+        min_anomaly_score = _clamp(min_anomaly_score, 0.0, 100.0)
+
+    min_incident_probability = payload.get("min_incident_probability")
+    try:
+        min_incident_probability = float(min_incident_probability) if min_incident_probability is not None else None
+    except (TypeError, ValueError):
+        min_incident_probability = None
+
+    if min_incident_probability is not None:
+        min_incident_probability = _clamp(min_incident_probability, 0.0, 1.0)
+
+    quiet_start_hour = payload.get("quiet_start_hour")
+    quiet_end_hour = payload.get("quiet_end_hour")
+    try:
+        quiet_start_hour = int(quiet_start_hour) if quiet_start_hour is not None else 22
+    except (TypeError, ValueError):
+        quiet_start_hour = 22
+    try:
+        quiet_end_hour = int(quiet_end_hour) if quiet_end_hour is not None else 6
+    except (TypeError, ValueError):
+        quiet_end_hour = 6
+
+    return {
+        "mode": mode,
+        "min_anomaly_score": min_anomaly_score,
+        "min_incident_probability": min_incident_probability,
+        "quiet_hours_enabled": _coerce_bool(payload.get("quiet_hours_enabled"), False),
+        "quiet_start_hour": _clamp(quiet_start_hour, 0, 23),
+        "quiet_end_hour": _clamp(quiet_end_hour, 0, 23),
+    }
+
+
+def _normalize_alert_delivery_entries(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    raw_entries = payload.get("entries")
+    if isinstance(raw_entries, dict):
+        raw_entries = [raw_entries]
+    if not isinstance(raw_entries, list):
+        raw_entries = []
+
+    normalized = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+
+        outcome = str(item.get("outcome") or "sent").strip().lower()
+        if outcome not in {"sent", "failed", "suppressed"}:
+            outcome = "sent"
+
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+
+        domain = item.get("domain")
+        if domain is not None:
+            domain = str(domain).strip()[:255] or None
+
+        trigger_summary = item.get("trigger_summary")
+        if trigger_summary is not None:
+            trigger_summary = str(trigger_summary).strip()[:500] or None
+
+        reason = item.get("reason")
+        if reason is not None:
+            reason = str(reason).strip()[:2000] or None
+
+        normalized.append({
+            "created_at": item.get("created_at"),
+            "domain": domain,
+            "outcome": outcome,
+            "trigger_summary": trigger_summary,
+            "reason": reason,
+            "metadata": metadata,
+        })
+
+    return normalized
+
+
 def _parse_day(value):
     if value is None:
         return None
@@ -188,6 +408,22 @@ def _parse_day(value):
         return datetime.strptime(text[:10], "%Y-%m-%d").date()
     except ValueError:
         return None
+
+
+def _parse_domain_range_args():
+    start_ts = request.args.get("start_ts", type=int)
+    end_ts = request.args.get("end_ts", type=int)
+
+    if start_ts is not None and start_ts < 0:
+        return None, None, "start_ts must be a non-negative unix timestamp"
+
+    if end_ts is not None and end_ts < 0:
+        return None, None, "end_ts must be a non-negative unix timestamp"
+
+    if start_ts is not None and end_ts is not None and start_ts > end_ts:
+        return None, None, "start_ts cannot be greater than end_ts"
+
+    return start_ts, end_ts, None
 
 
 def _mean(values):
@@ -917,6 +1153,15 @@ def overview():
                 "policy_adkim": row.get("policy_adkim"),
                 "policy_aspf": row.get("policy_aspf"),
             }
+
+            top_failing_source_ip = row.get("top_failing_source_ip")
+            if top_failing_source_ip in {None, "", "__unknown__"}:
+                top_failing_source_ip = None
+
+            top_failing_sender = row.get("top_failing_sender")
+            if top_failing_sender in {None, "", "__unknown__"}:
+                top_failing_sender = None
+
             latest_report = {
                 "org_name": row.get("latest_org_name"),
                 "email": row.get("latest_email"),
@@ -946,6 +1191,10 @@ def overview():
                 "failing_source_count": failing_source_count,
                 "status": status,
                 "policy": policy,
+                "top_failing_source": {
+                    "source_ip": top_failing_source_ip,
+                    "sender": top_failing_sender,
+                } if top_failing_source_ip or top_failing_sender else None,
                 "latest_report": latest_report,
             }
             domains.append(domain_data)
@@ -1000,7 +1249,11 @@ def overview():
 def domain_summary(domain):
     conn = _db()
     try:
-        data = get_domain_summary(conn, domain)
+        start_ts, end_ts, range_error = _parse_domain_range_args()
+        if range_error:
+            return jsonify({"error": range_error}), 400
+
+        data = get_domain_summary(conn, domain, start_ts=start_ts, end_ts=end_ts)
         if not data or data.get("total_count") is None:
             return jsonify({"error": "Domain not found"}), 404
 
@@ -1016,7 +1269,7 @@ def domain_summary(domain):
         none_count = data["none_count"] or 0
         protected_count = reject_count + quarantine_count
 
-        latest_report = get_latest_report_metadata(conn, domain)
+        latest_report = get_latest_report_metadata(conn, domain, start_ts=start_ts, end_ts=end_ts)
 
         return jsonify({
             "domain": domain,
@@ -1051,8 +1304,12 @@ def domain_summary(domain):
 def domain_sources(domain):
     conn = _db()
     try:
+        start_ts, end_ts, range_error = _parse_domain_range_args()
+        if range_error:
+            return jsonify({"error": range_error}), 400
+
         known_networks = _load_known_source_networks()
-        rows = get_domain_sources(conn, domain)
+        rows = get_domain_sources(conn, domain, start_ts=start_ts, end_ts=end_ts)
         include_geo = _should_geo_lookup()
 
         cached_geo_by_ip = {}
@@ -1103,7 +1360,11 @@ def domain_sources(domain):
 def domain_failures(domain):
     conn = _db()
     try:
-        return jsonify(get_domain_failures(conn, domain))
+        start_ts, end_ts, range_error = _parse_domain_range_args()
+        if range_error:
+            return jsonify({"error": range_error}), 400
+
+        return jsonify(get_domain_failures(conn, domain, start_ts=start_ts, end_ts=end_ts))
     finally:
         conn.close()
 
@@ -1112,7 +1373,11 @@ def domain_failures(domain):
 def domain_trend(domain):
     conn = _db()
     try:
-        return jsonify(get_failure_trend(conn, domain))
+        start_ts, end_ts, range_error = _parse_domain_range_args()
+        if range_error:
+            return jsonify({"error": range_error}), 400
+
+        return jsonify(get_failure_trend(conn, domain, start_ts=start_ts, end_ts=end_ts))
     finally:
         conn.close()
 
@@ -1150,6 +1415,243 @@ def alerting_settings_save():
                 "recipients": _normalize_recipients((saved or {}).get("recipients", defaults["recipients"])),
             },
         })
+    finally:
+        conn.close()
+
+
+@api_route("/queue/workflow", methods=["GET"])
+def queue_workflow_get():
+    conn = _db()
+    try:
+        return jsonify({"entries": get_queue_workflow(conn)})
+    finally:
+        conn.close()
+
+
+@api_route("/queue/workflow", methods=["POST"])
+def queue_workflow_save():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    normalized = _normalize_queue_workflow_payload(payload)
+    normalized["updated_by"] = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        upsert_queue_workflow_entry(conn, domain, normalized)
+        entry = get_queue_workflow(conn).get(domain)
+        return jsonify({"saved": True, "domain": domain, "entry": entry})
+    finally:
+        conn.close()
+
+
+@api_route("/queue/workflow", methods=["DELETE"])
+def queue_workflow_delete():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        delete_queue_workflow_entry(conn, domain, updated_by=updated_by)
+        return jsonify({"deleted": True, "domain": domain})
+    finally:
+        conn.close()
+
+
+@api_route("/domain/checklist", methods=["GET"])
+def domain_checklist_get():
+    domain = str(request.args.get("domain", default="", type=str) or "").strip()
+
+    conn = _db()
+    try:
+        entries = get_domain_investigation_checklists(conn)
+        if domain:
+            return jsonify({"domain": domain, "entry": entries.get(domain)})
+
+        return jsonify({"entries": entries})
+    finally:
+        conn.close()
+
+
+@api_route("/domain/checklist", methods=["POST"])
+def domain_checklist_save():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    normalized_state = _normalize_domain_checklist_payload(payload)
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        upsert_domain_investigation_checklist(
+            conn,
+            domain,
+            normalized_state,
+            updated_by=updated_by,
+        )
+        entry = get_domain_investigation_checklists(conn).get(domain)
+        return jsonify({"saved": True, "domain": domain, "entry": entry})
+    finally:
+        conn.close()
+
+
+@api_route("/domain/checklist", methods=["DELETE"])
+def domain_checklist_delete():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        delete_domain_investigation_checklist(conn, domain, updated_by=updated_by)
+        return jsonify({"deleted": True, "domain": domain})
+    finally:
+        conn.close()
+
+
+@api_route("/source-trust", methods=["GET"])
+def source_trust_get():
+    conn = _db()
+    try:
+        return jsonify({"entries": get_source_trust_overrides(conn)})
+    finally:
+        conn.close()
+
+
+@api_route("/source-trust", methods=["POST"])
+def source_trust_save():
+    payload = request.get_json(silent=True) or {}
+    source_ip = str(payload.get("source_ip") or "").strip()
+    if not source_ip:
+        return jsonify({"error": "source_ip is required"}), 400
+
+    trust = _normalize_source_trust(payload.get("trust"))
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        if trust == "unknown":
+            delete_source_trust_override(conn, source_ip, updated_by=updated_by)
+            return jsonify({"saved": True, "source_ip": source_ip, "entry": None})
+
+        upsert_source_trust_override(conn, source_ip, trust, updated_by=updated_by)
+        entry = get_source_trust_overrides(conn).get(source_ip)
+        return jsonify({"saved": True, "source_ip": source_ip, "entry": entry})
+    finally:
+        conn.close()
+
+
+@api_route("/source-trust", methods=["DELETE"])
+def source_trust_delete():
+    payload = request.get_json(silent=True) or {}
+    source_ip = str(payload.get("source_ip") or "").strip()
+    if not source_ip:
+        return jsonify({"error": "source_ip is required"}), 400
+
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        delete_source_trust_override(conn, source_ip, updated_by=updated_by)
+        return jsonify({"deleted": True, "source_ip": source_ip})
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/overrides", methods=["GET"])
+def alerting_overrides_get():
+    conn = _db()
+    try:
+        return jsonify({"entries": get_alerting_domain_overrides(conn)})
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/overrides", methods=["POST"])
+def alerting_overrides_save():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    normalized = _normalize_alerting_override_payload(payload)
+    normalized["updated_by"] = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        upsert_alerting_domain_override(conn, domain, normalized)
+        entry = get_alerting_domain_overrides(conn).get(domain)
+        return jsonify({"saved": True, "domain": domain, "entry": entry})
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/overrides", methods=["DELETE"])
+def alerting_overrides_delete():
+    payload = request.get_json(silent=True) or {}
+    domain = str(payload.get("domain") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+
+    updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
+
+    conn = _db()
+    try:
+        delete_alerting_domain_override(conn, domain, updated_by=updated_by)
+        return jsonify({"deleted": True, "domain": domain})
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/history", methods=["GET"])
+def alerting_history_get():
+    outcome = str(request.args.get("outcome", default="") or "").strip().lower()
+    if outcome not in {"sent", "failed", "suppressed"}:
+        outcome = None
+
+    limit = request.args.get("limit", default=250, type=int)
+    conn = _db()
+    try:
+        return jsonify({"events": get_alert_delivery_events(conn, limit=limit, outcome=outcome)})
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/history", methods=["POST"])
+def alerting_history_append():
+    payload = request.get_json(silent=True) or {}
+    entries = _normalize_alert_delivery_entries(payload)
+    if len(entries) == 0:
+        return jsonify({"error": "entries is required"}), 400
+
+    conn = _db()
+    try:
+        append_alert_delivery_events(conn, entries)
+        return jsonify({
+            "saved": len(entries),
+            "events": get_alert_delivery_events(conn, limit=250),
+        })
+    finally:
+        conn.close()
+
+
+@api_route("/alerting/history", methods=["DELETE"])
+def alerting_history_clear():
+    conn = _db()
+    try:
+        clear_alert_delivery_events(conn)
+        return jsonify({"cleared": True})
     finally:
         conn.close()
 

@@ -177,9 +177,22 @@ def get_all_domains(conn):
     return [dict(r) for r in rows]
 
 
-def get_domain_summary(conn, domain):
+def get_domain_summary(conn, domain, start_ts=None, end_ts=None):
+    where_parts = ["r.policy_domain = ?"]
+    params = [domain]
+
+    if start_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) >= ?")
+        params.append(int(start_ts))
+
+    if end_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) <= ?")
+        params.append(int(end_ts))
+
+    where_clause = " AND ".join(where_parts)
+
     row = conn.execute(
-        """
+        f"""
         SELECT
             SUM(rc.count)                                                          AS total_count,
             SUM(CASE WHEN rc.dkim_alignment = 'pass'
@@ -203,31 +216,54 @@ def get_domain_summary(conn, domain):
             COUNT(DISTINCT r.id)                                                   AS report_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = ?
+        WHERE {where_clause}
         """,
-        (domain,),
+        tuple(params),
     ).fetchone()
     if not row:
         return {}
 
+    latest_policy_params = [domain]
+    latest_policy_filters = ["policy_domain = ?"]
+    if start_ts is not None:
+        latest_policy_filters.append("COALESCE(date_begin, 0) >= ?")
+        latest_policy_params.append(int(start_ts))
+    if end_ts is not None:
+        latest_policy_filters.append("COALESCE(date_begin, 0) <= ?")
+        latest_policy_params.append(int(end_ts))
+    latest_policy_where = " AND ".join(latest_policy_filters)
+
     summary = dict(row)
     latest_policy = conn.execute(
-        """
+        f"""
         SELECT policy_p, policy_sp, policy_pct, policy_adkim, policy_aspf
         FROM reports
-        WHERE policy_domain = ?
+        WHERE {latest_policy_where}
         ORDER BY date_end DESC, id DESC
         LIMIT 1
         """,
-        (domain,),
+        tuple(latest_policy_params),
     ).fetchone()
     summary["policy"] = dict(latest_policy) if latest_policy else {}
     return summary
 
 
-def get_domain_sources(conn, domain):
+def get_domain_sources(conn, domain, start_ts=None, end_ts=None):
+    where_parts = ["r.policy_domain = ?"]
+    params = [domain]
+
+    if start_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) >= ?")
+        params.append(int(start_ts))
+
+    if end_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) <= ?")
+        params.append(int(end_ts))
+
+    where_clause = " AND ".join(where_parts)
+
     rows = conn.execute(
-        """
+        f"""
         SELECT
             rc.source_ip,
             rc.header_from,
@@ -249,18 +285,34 @@ def get_domain_sources(conn, domain):
                      THEN rc.count ELSE 0 END)                                   AS none_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = ?
+        WHERE {where_clause}
         GROUP BY rc.source_ip, rc.header_from, rc.envelope_from, rc.envelope_to
         ORDER BY total_count DESC
         """,
-        (domain,),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_domain_failures(conn, domain):
+def get_domain_failures(conn, domain, start_ts=None, end_ts=None):
+    where_parts = [
+        "r.policy_domain = ?",
+        "(COALESCE(rc.dkim_alignment, 'fail') != 'pass' AND COALESCE(rc.spf_alignment, 'fail') != 'pass')",
+    ]
+    params = [domain]
+
+    if start_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) >= ?")
+        params.append(int(start_ts))
+
+    if end_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) <= ?")
+        params.append(int(end_ts))
+
+    where_clause = " AND ".join(where_parts)
+
     rows = conn.execute(
-        """
+        f"""
         SELECT
             rc.source_ip,
             rc.count,
@@ -282,19 +334,30 @@ def get_domain_failures(conn, domain):
             r.org_name
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = ?
-          AND (COALESCE(rc.dkim_alignment, 'fail') != 'pass'
-           AND COALESCE(rc.spf_alignment, 'fail') != 'pass')
+        WHERE {where_clause}
         ORDER BY r.date_begin DESC
         """,
-        (domain,),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_failure_trend(conn, domain):
+def get_failure_trend(conn, domain, start_ts=None, end_ts=None):
+    where_parts = ["r.policy_domain = ?"]
+    params = [domain]
+
+    if start_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) >= ?")
+        params.append(int(start_ts))
+
+    if end_ts is not None:
+        where_parts.append("COALESCE(r.date_begin, 0) <= ?")
+        params.append(int(end_ts))
+
+    where_clause = " AND ".join(where_parts)
+
     rows = conn.execute(
-        """
+        f"""
         SELECT
             DATE(r.date_begin, 'unixepoch') AS date,
             SUM(CASE WHEN COALESCE(rc.dkim_alignment, 'fail') != 'pass'
@@ -303,25 +366,38 @@ def get_failure_trend(conn, domain):
             SUM(rc.count) AS total_count
         FROM records rc
         JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = ?
+        WHERE {where_clause}
         GROUP BY DATE(r.date_begin, 'unixepoch')
         ORDER BY date ASC
         """,
-        (domain,),
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_latest_report_metadata(conn, domain):
+def get_latest_report_metadata(conn, domain, start_ts=None, end_ts=None):
+    where_parts = ["policy_domain = ?"]
+    params = [domain]
+
+    if start_ts is not None:
+        where_parts.append("COALESCE(date_begin, 0) >= ?")
+        params.append(int(start_ts))
+
+    if end_ts is not None:
+        where_parts.append("COALESCE(date_begin, 0) <= ?")
+        params.append(int(end_ts))
+
+    where_clause = " AND ".join(where_parts)
+
     row = conn.execute(
-        """
+        f"""
         SELECT org_name, email, report_id, date_begin, date_end
         FROM reports
-        WHERE policy_domain = ?
+        WHERE {where_clause}
         ORDER BY date_end DESC, id DESC
         LIMIT 1
         """,
-        (domain,),
+        tuple(params),
     ).fetchone()
     return dict(row) if row else None
 

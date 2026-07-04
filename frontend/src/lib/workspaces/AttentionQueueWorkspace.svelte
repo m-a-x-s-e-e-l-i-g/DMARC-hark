@@ -8,6 +8,7 @@
     lastUpdatedAt = null,
     staleAfterMs = 3 * 60 * 1000,
     selectedDomain = '',
+    dateRange = null,
     onRetryOverview = () => {},
     onSelectDomain = () => {}
   } = $props()
@@ -53,6 +54,9 @@
       <p class="section-copy">
         Work through the highest-risk domains first using policy exposure, fail pressure, and risky source signals.
       </p>
+      {#if dateRange?.label}
+        <p class="range-note">Window: {dateRange.label}</p>
+      {/if}
     </div>
 
     <div class="status-row">
@@ -76,7 +80,8 @@
   <AttentionQueuePanel
     {overview}
     {selectedDomain}
-    onSelectDomain={(domain) => onSelectDomain(domain)}
+    {dateRange}
+    onSelectDomain={(domain, handoff) => onSelectDomain(domain, handoff)}
   />
 </section>
 
@@ -114,6 +119,13 @@
     font-size: 0.92rem;
     max-width: 70ch;
     line-height: 1.45;
+  }
+
+  .range-note {
+    margin-top: 0.32rem;
+    color: #0369a1;
+    font-size: 0.8rem;
+    font-weight: 620;
   }
 
   .status-row {

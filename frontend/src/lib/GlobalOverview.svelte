@@ -1,4 +1,6 @@
 <script>
+  import { extractLatestReportTimestamp, isTimestampInDateRange } from './dateRange.js'
+
   let {
     overview = null,
     loading = false,
@@ -6,12 +8,71 @@
     lastUpdatedAt = null,
     staleAfterMs = 3 * 60 * 1000,
     selectedDomain = '',
+    dateRange = null,
     onRetryOverview = () => {},
     onSelectDomain = () => {}
   } = $props()
 
-  const totals = $derived(overview?.totals ?? {})
   const domains = $derived(Array.isArray(overview?.domains) ? overview.domains : [])
+
+  const filteredDomains = $derived.by(() => {
+    if (!Array.isArray(domains) || domains.length === 0) {
+      return []
+    }
+
+    if (!dateRange || !dateRange.valid) {
+      return domains
+    }
+
+    return domains.filter((row) => {
+      const latestTimestamp = extractLatestReportTimestamp(row.latest_report)
+      return latestTimestamp ? isTimestampInDateRange(latestTimestamp, dateRange) : false
+    })
+  })
+
+  const displayTotals = $derived.by(() => {
+    const bucket = {
+      domain_count: filteredDomains.length,
+      total_count: 0,
+      pass_count: 0,
+      fail_count: 0,
+      protected_count: 0,
+      critical_domains: 0,
+      watch_domains: 0,
+      healthy_domains: 0,
+      no_data_domains: 0,
+      fail_rate: 0,
+      pass_rate: 0,
+      protected_rate: 0,
+      failing_source_count: 0,
+    }
+
+    for (const row of filteredDomains) {
+      bucket.total_count += Number(row.total_count ?? 0)
+      bucket.pass_count += Number(row.pass_count ?? 0)
+      bucket.fail_count += Number(row.fail_count ?? 0)
+      bucket.protected_count += Number(row.protected_count ?? 0)
+      bucket.failing_source_count += Number(row.failing_source_count ?? 0)
+
+      if (row.status === 'critical') {
+        bucket.critical_domains += 1
+      } else if (row.status === 'watch') {
+        bucket.watch_domains += 1
+      } else if (row.status === 'healthy') {
+        bucket.healthy_domains += 1
+      } else {
+        bucket.no_data_domains += 1
+      }
+    }
+
+    if (bucket.total_count > 0) {
+      bucket.fail_rate = (bucket.fail_count / bucket.total_count) * 100
+      bucket.pass_rate = (bucket.pass_count / bucket.total_count) * 100
+      bucket.protected_rate = (bucket.protected_count / bucket.total_count) * 100
+    }
+
+    return bucket
+  })
 
   function formatPercent(value) {
     return `${Number(value ?? 0).toFixed(1)}%`
@@ -95,12 +156,50 @@
     return Date.now() - timestamp > staleAfterMs
   }
 
-  function selectDomain(domain) {
+  function toFiniteNumber(value, fallback = 0) {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : fallback
+  }
+
+  function deriveHandoff(row) {
+    const failRate = toFiniteNumber(row?.fail_rate)
+    const failCount = toFiniteNumber(row?.fail_count)
+    const riskySources = toFiniteNumber(row?.failing_source_count)
+    const policyMode = String(row?.policy?.policy_p ?? 'none').toLowerCase()
+    const sourceIp = row?.top_failing_source?.source_ip || null
+
+    let focus = 'summary'
+    let cue = 'Start with a quick summary review for this domain.'
+
+    if (policyMode === 'none' && failCount > 0) {
+      focus = 'policy'
+      cue = 'Monitor-only policy is active while failures are present.'
+    } else if (riskySources > 0) {
+      focus = 'sources'
+      cue = 'Review unknown or risky sending sources first.'
+    } else if (failRate >= 2 || failCount > 0) {
+      focus = 'failures'
+      cue = 'Inspect the latest failing records and alignment outcomes.'
+    } else {
+      focus = 'trend'
+      cue = 'Check the trend to confirm risk is stable or improving.'
+    }
+
+    return {
+      origin: 'overview',
+      focus,
+      sourceIp,
+      cue,
+    }
+  }
+
+  function selectDomain(row) {
+    const domain = row?.domain
     if (!domain) {
       return
     }
 
-    onSelectDomain(domain)
+    onSelectDomain(domain, deriveHandoff(row))
   }
 </script>
 
@@ -110,6 +209,9 @@
       <p class="eyebrow">General overview</p>
       <h2>Cross-domain DMARC health</h2>
       <p class="subcopy">Use this to spot domains that need attention before diving into domain-specific details.</p>
+      {#if dateRange?.label}
+        <p class="range-note">Window: {dateRange.label}</p>
+      {/if}
     </div>
 
     <div class="status-row">
@@ -126,7 +228,7 @@
     <p class="overview-error">{error}</p>
   {/if}
 
-  {#if loading && domains.length === 0}
+  {#if loading && filteredDomains.length === 0}
     <div class="kpi-grid" aria-hidden="true">
       {#each Array(5) as _}
         <article class="kpi-card skeleton-card">
@@ -136,29 +238,29 @@
       {/each}
     </div>
     <div class="table-skeleton">Loading cross-domain data...</div>
-  {:else if domains.length === 0}
+  {:else if filteredDomains.length === 0}
     <p class="empty">No domains available yet. Start a mailbox sync to build a global overview.</p>
   {:else}
     <div class="kpi-grid">
       <article class="kpi-card">
         <p>Domains monitored</p>
-        <strong>{formatCount(totals.domain_count)}</strong>
+        <strong>{formatCount(displayTotals.domain_count)}</strong>
       </article>
       <article class="kpi-card">
         <p>Total messages</p>
-        <strong>{formatCount(totals.total_count)}</strong>
+        <strong>{formatCount(displayTotals.total_count)}</strong>
       </article>
       <article class="kpi-card danger-kpi">
         <p>Global fail rate</p>
-        <strong>{formatPercent(totals.fail_rate)}</strong>
+        <strong>{formatPercent(displayTotals.fail_rate)}</strong>
       </article>
       <article class="kpi-card warn-kpi">
         <p>Critical domains</p>
-        <strong>{formatCount(totals.critical_domains)}</strong>
+        <strong>{formatCount(displayTotals.critical_domains)}</strong>
       </article>
       <article class="kpi-card warn-kpi">
         <p>Watch domains</p>
-        <strong>{formatCount(totals.watch_domains)}</strong>
+        <strong>{formatCount(displayTotals.watch_domains)}</strong>
       </article>
     </div>
 
@@ -176,7 +278,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each domains as row}
+          {#each filteredDomains as row}
             <tr class:selected-row={row.domain === selectedDomain}>
               <td class="domain-cell">{row.domain}</td>
               <td>
@@ -194,7 +296,7 @@
               <td>{formatCount(row.failing_source_count)}</td>
               <td>{formatLatestWindow(row.latest_report)}</td>
               <td class="action-cell">
-                <button class="open-btn" onclick={() => selectDomain(row.domain)}>
+                <button class="open-btn" onclick={() => selectDomain(row)}>
                   {row.domain === selectedDomain ? 'Viewing' : 'Open'}
                 </button>
               </td>
@@ -296,6 +398,13 @@
     margin-top: 0.35rem;
     color: #475569;
     font-size: 0.92rem;
+  }
+
+  .range-note {
+    margin-top: 0.32rem;
+    color: #0369a1;
+    font-size: 0.8rem;
+    font-weight: 620;
   }
 
   .empty {

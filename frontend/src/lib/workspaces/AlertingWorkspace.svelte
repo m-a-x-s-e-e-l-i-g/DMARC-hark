@@ -1,4 +1,14 @@
 <script>
+  import { onMount } from 'svelte'
+  import {
+    appendAlertHistoryEntries,
+    clearAlertHistory as clearAlertHistoryApi,
+    deleteAlertingDomainOverride,
+    getAlertHistory,
+    getAlertingDomainOverrides,
+    saveAlertingDomainOverride,
+  } from '../api.js'
+
   let {
     domains = [],
     settings = null,
@@ -20,12 +30,26 @@
   let capEnabled = $state(true)
   let maxAlertsPerDay = $state(30)
   let domainFilter = $state('')
+  let alertHistory = $state([])
+  let historyOutcomeFilter = $state('all')
+  let domainOverrides = $state({})
+  let overrideDomain = $state('')
+  let overrideMode = $state('inherit')
+  let overrideMinAnomaly = $state('')
+  let overrideMinIncident = $state('')
+  let quietHoursEnabled = $state(false)
+  let quietStartHour = $state(22)
+  let quietEndHour = $state(6)
+
+  const ALERT_ACK_HOURS = 6
 
   const insightRows = $derived(Array.isArray(insights?.domains) ? insights.domains : [])
   const insightSummary = $derived(insights?.summary ?? {})
   const filteredInsights = $derived(
     domainFilter ? insightRows.filter((row) => row.domain === domainFilter) : insightRows
   )
+  const alertLifecycleByDomain = $derived.by(() => buildAlertLifecycleState(alertHistory))
+
   const alertPreview = $derived(
     buildAlertPreview(filteredInsights, {
       enabled,
@@ -36,8 +60,35 @@
       sendFrequency,
       capEnabled,
       maxAlertsPerDay,
+      domainOverrides,
+      lifecycleByDomain: alertLifecycleByDomain,
     })
   )
+
+  const lifecycleSummary = $derived.by(() => {
+    const bucket = {
+      active: 0,
+      acknowledged: 0,
+      snoozed: 0,
+      escalated: 0,
+      resolved: 0,
+    }
+
+    for (const row of insightRows) {
+      const state = lifecycleStateForDomain(row?.domain)
+      bucket[state.status] = (bucket[state.status] ?? 0) + 1
+    }
+
+    return bucket
+  })
+
+  const filteredAlertHistory = $derived.by(() => {
+    if (historyOutcomeFilter === 'all') {
+      return alertHistory
+    }
+
+    return alertHistory.filter((entry) => entry.outcome === historyOutcomeFilter)
+  })
 
   $effect(() => {
     if (!settings) {
@@ -80,6 +131,206 @@
     return Math.max(minimum, Math.min(maximum, value))
   }
 
+  function toTimestampMs(value) {
+    if (value == null) {
+      return null
+    }
+
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value
+    }
+
+    const raw = String(value)
+    const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
+    const withTimezone = /[zZ]|[+-]\d\d:\d\d$/.test(normalized)
+      ? normalized
+      : `${normalized}Z`
+
+    const parsed = Date.parse(withTimezone)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+
+  function buildAlertLifecycleState(historyEntries) {
+    const rows = Array.isArray(historyEntries) ? historyEntries : []
+    const nowMs = Date.now()
+    const byDomain = {}
+
+    for (const entry of rows) {
+      const domain = String(entry?.domain ?? '').trim()
+      if (!domain || byDomain[domain]) {
+        continue
+      }
+
+      const metadata = entry?.metadata && typeof entry.metadata === 'object'
+        ? entry.metadata
+        : {}
+      const eventType = String(metadata.event_type ?? '').trim().toLowerCase()
+      if (eventType !== 'lifecycle') {
+        continue
+      }
+
+      const action = String(metadata.lifecycle_action ?? '').trim().toLowerCase()
+      const untilRaw = metadata.until ?? metadata.snoozed_until ?? metadata.ack_until ?? null
+      const untilMs = toTimestampMs(untilRaw)
+
+      let status = 'active'
+      if (action === 'acknowledge') {
+        status = untilMs && untilMs > nowMs ? 'acknowledged' : 'active'
+      } else if (action === 'snooze') {
+        status = untilMs && untilMs > nowMs ? 'snoozed' : 'active'
+      } else if (action === 'escalate') {
+        status = 'escalated'
+      } else if (action === 'resolve') {
+        status = 'resolved'
+      } else if (action === 'reopen') {
+        status = 'active'
+      }
+
+      byDomain[domain] = {
+        status,
+        action,
+        untilMs,
+        untilIso: untilMs ? new Date(untilMs).toISOString() : null,
+        updatedAt: entry?.created_at ?? null,
+        reason: entry?.reason ?? null,
+      }
+    }
+
+    return byDomain
+  }
+
+  function lifecycleStateForDomain(domain) {
+    const key = String(domain ?? '').trim()
+    const state = key ? alertLifecycleByDomain?.[key] : null
+
+    if (!state || typeof state !== 'object') {
+      return {
+        status: 'active',
+        action: 'none',
+        untilMs: null,
+        untilIso: null,
+        updatedAt: null,
+        reason: null,
+      }
+    }
+
+    return {
+      status: state.status ?? 'active',
+      action: state.action ?? 'none',
+      untilMs: state.untilMs ?? null,
+      untilIso: state.untilIso ?? null,
+      updatedAt: state.updatedAt ?? null,
+      reason: state.reason ?? null,
+    }
+  }
+
+  function lifecycleStatusLabel(state) {
+    const status = String(state?.status ?? 'active')
+    if (status === 'acknowledged') {
+      return 'Acknowledged'
+    }
+    if (status === 'snoozed') {
+      return 'Snoozed'
+    }
+    if (status === 'escalated') {
+      return 'Escalated'
+    }
+    if (status === 'resolved') {
+      return 'Resolved'
+    }
+    return 'Active'
+  }
+
+  function lifecycleSnoozeLabel(state) {
+    if (!state?.untilIso || (state.status !== 'acknowledged' && state.status !== 'snoozed')) {
+      return null
+    }
+
+    return `Until ${formatHistoryTime(state.untilIso)}`
+  }
+
+  function lifecycleActionEntry(domain, action, options = {}) {
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const normalizedDomain = String(domain ?? '').trim()
+
+    let outcome = 'sent'
+    let triggerSummary = `Lifecycle: ${action}`
+    let reason = 'Lifecycle event recorded.'
+    const metadata = {
+      event_type: 'lifecycle',
+      lifecycle_action: action,
+      operator: 'ui',
+    }
+
+    if (action === 'acknowledge') {
+      const hours = Math.max(1, Math.round(toNumber(options.hours, ALERT_ACK_HOURS)))
+      const until = new Date(now.getTime() + (hours * 60 * 60 * 1000)).toISOString()
+      metadata.until = until
+      metadata.ack_until = until
+      outcome = 'suppressed'
+      reason = `Acknowledged for ${hours}h.`
+    } else if (action === 'snooze') {
+      const hours = Math.max(1, Math.round(toNumber(options.hours, 24)))
+      const until = new Date(now.getTime() + (hours * 60 * 60 * 1000)).toISOString()
+      metadata.until = until
+      metadata.snoozed_until = until
+      outcome = 'suppressed'
+      reason = `Snoozed for ${hours}h.`
+    } else if (action === 'escalate') {
+      outcome = 'sent'
+      triggerSummary = 'Lifecycle: escalation'
+      reason = 'Escalated to incident response workflow.'
+      metadata.escalation_level = 'ops'
+    } else if (action === 'resolve') {
+      outcome = 'suppressed'
+      reason = 'Marked resolved by operator.'
+    } else if (action === 'reopen') {
+      outcome = 'sent'
+      reason = 'Reopened alert flow for this domain.'
+    }
+
+    return {
+      created_at: nowIso,
+      domain: normalizedDomain,
+      outcome,
+      trigger_summary: triggerSummary,
+      reason,
+      metadata,
+    }
+  }
+
+  function applyLifecycleAction(domain, action, options = {}) {
+    const normalizedDomain = String(domain ?? '').trim()
+    if (!normalizedDomain) {
+      return
+    }
+
+    recordAlertHistory([
+      lifecycleActionEntry(normalizedDomain, action, options)
+    ])
+  }
+
+  function acknowledgeDomainAlert(domain) {
+    applyLifecycleAction(domain, 'acknowledge', { hours: ALERT_ACK_HOURS })
+  }
+
+  function snoozeDomainAlert(domain, hours) {
+    applyLifecycleAction(domain, 'snooze', { hours })
+  }
+
+  function escalateDomainAlert(domain) {
+    applyLifecycleAction(domain, 'escalate')
+  }
+
+  function resolveDomainAlert(domain) {
+    applyLifecycleAction(domain, 'resolve')
+  }
+
+  function reopenDomainAlert(domain) {
+    applyLifecycleAction(domain, 'reopen')
+  }
+
   const dayLabelFormatter = new Intl.DateTimeFormat('en-GB', {
     weekday: 'short',
     day: '2-digit',
@@ -104,6 +355,230 @@
     return !normalized.startsWith('keep current')
   }
 
+  function defaultDomainOverride() {
+    return {
+      mode: 'inherit',
+      min_anomaly_score: null,
+      min_incident_probability: null,
+      quiet_hours_enabled: false,
+      quiet_start_hour: 22,
+      quiet_end_hour: 6,
+    }
+  }
+
+  function getDomainOverride(domain) {
+    const raw = domainOverrides?.[domain]
+    if (!raw || typeof raw !== 'object') {
+      return defaultDomainOverride()
+    }
+
+    return {
+      ...defaultDomainOverride(),
+      ...raw,
+    }
+  }
+
+  async function loadPersistedAlertingData() {
+    const [historyResult, overridesResult] = await Promise.allSettled([
+      getAlertHistory({ limit: 250 }),
+      getAlertingDomainOverrides(),
+    ])
+
+    if (historyResult.status === 'fulfilled') {
+      const historyRows = historyResult.value?.events
+      alertHistory = Array.isArray(historyRows) ? historyRows : []
+    } else {
+      alertHistory = []
+    }
+
+    if (overridesResult.status === 'fulfilled') {
+      const overrideRows = overridesResult.value?.entries
+      domainOverrides = overrideRows && typeof overrideRows === 'object' ? overrideRows : {}
+    } else {
+      domainOverrides = {}
+    }
+  }
+
+  function selectOverrideDomain(domain) {
+    overrideDomain = domain
+    if (!domain) {
+      overrideMode = 'inherit'
+      overrideMinAnomaly = ''
+      overrideMinIncident = ''
+      quietHoursEnabled = false
+      quietStartHour = 22
+      quietEndHour = 6
+      return
+    }
+
+    const override = getDomainOverride(domain)
+    overrideMode = String(override.mode ?? 'inherit')
+    overrideMinAnomaly = override.min_anomaly_score == null ? '' : String(override.min_anomaly_score)
+    overrideMinIncident = override.min_incident_probability == null ? '' : String(override.min_incident_probability)
+    quietHoursEnabled = Boolean(override.quiet_hours_enabled)
+    quietStartHour = Number(override.quiet_start_hour ?? 22)
+    quietEndHour = Number(override.quiet_end_hour ?? 6)
+  }
+
+  async function saveOverrideForDomain() {
+    if (!overrideDomain) {
+      return
+    }
+
+    const anomalyThreshold = overrideMinAnomaly === ''
+      ? null
+      : clampNumber(toNumber(overrideMinAnomaly, minAnomalyScore), 0, 100)
+    const incidentThreshold = overrideMinIncident === ''
+      ? null
+      : clampNumber(toNumber(overrideMinIncident, minIncidentProbability), 0, 1)
+
+    const previousOverrides = domainOverrides
+    const nextOverrides = {
+      ...domainOverrides,
+      [overrideDomain]: {
+        mode: overrideMode,
+        min_anomaly_score: anomalyThreshold,
+        min_incident_probability: incidentThreshold,
+        quiet_hours_enabled: quietHoursEnabled,
+        quiet_start_hour: clampNumber(toNumber(quietStartHour, 22), 0, 23),
+        quiet_end_hour: clampNumber(toNumber(quietEndHour, 6), 0, 23),
+        updated_at: new Date().toISOString(),
+      },
+    }
+    domainOverrides = nextOverrides
+
+    try {
+      await saveAlertingDomainOverride({
+        domain: overrideDomain,
+        mode: overrideMode,
+        minAnomalyScore: anomalyThreshold,
+        minIncidentProbability: incidentThreshold,
+        quietHoursEnabled,
+        quietStartHour: clampNumber(toNumber(quietStartHour, 22), 0, 23),
+        quietEndHour: clampNumber(toNumber(quietEndHour, 6), 0, 23),
+      })
+    } catch {
+      domainOverrides = previousOverrides
+    }
+  }
+
+  async function clearOverrideForDomain() {
+    if (!overrideDomain) {
+      return
+    }
+
+    const previousOverrides = domainOverrides
+    const next = { ...domainOverrides }
+    delete next[overrideDomain]
+    domainOverrides = next
+
+    try {
+      await deleteAlertingDomainOverride({ domain: overrideDomain })
+    } catch {
+      domainOverrides = previousOverrides
+    }
+
+    selectOverrideDomain(overrideDomain)
+  }
+
+  function recordAlertHistory(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return
+    }
+
+    alertHistory = [...entries, ...alertHistory].slice(0, 250)
+    void appendAlertHistoryEntries(entries)
+  }
+
+  function runDeliverySimulation() {
+    const nowIso = new Date().toISOString()
+    const entries = []
+
+    const rankedDomains = [...(alertPreview.domainBreakdown ?? [])]
+    const capLimit = capEnabled ? Math.max(1, Math.round(toNumber(maxAlertsPerDay, 30))) : Number.POSITIVE_INFINITY
+
+    rankedDomains.forEach((row, index) => {
+      if (row.reasonCount <= 0 && !row.suppressionReason) {
+        return
+      }
+
+      const triggerLabel = row.reasons.map((reason) => reason.shortLabel).join(', ') || 'No trigger detail'
+      let outcome = enabled ? 'sent' : 'suppressed'
+      let reason = enabled ? 'Simulation sent' : 'Alerting disabled in settings'
+
+      if (enabled && index >= capLimit) {
+        outcome = 'suppressed'
+        reason = 'Suppressed by daily cap simulation'
+      } else if (enabled && row.suppressionReason) {
+        outcome = 'suppressed'
+        reason = row.suppressionReason
+      } else if (enabled && row.reasonCount >= 3 && index % 5 === 0) {
+        outcome = 'failed'
+        reason = 'Delivery simulation injected a transient send failure'
+      }
+
+      entries.push({
+        id: `${Date.now()}-${index}-${row.domain}`,
+        created_at: nowIso,
+        domain: row.domain,
+        outcome,
+        trigger_summary: triggerLabel,
+        reason,
+      })
+    })
+
+    if (entries.length === 0) {
+      entries.push({
+        id: `${Date.now()}-clear`,
+        created_at: nowIso,
+        domain: domainFilter || 'all-domains',
+        outcome: 'suppressed',
+        trigger_summary: 'No matching triggers',
+        reason: 'Simulation found no domains crossing active thresholds',
+      })
+    }
+
+    recordAlertHistory(entries)
+  }
+
+  function clearAlertHistory() {
+    alertHistory = []
+    void clearAlertHistoryApi()
+  }
+
+  function formatHistoryTime(value) {
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) {
+      return value
+    }
+
+    return date.toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  }
+
+  onMount(() => {
+    void loadPersistedAlertingData()
+
+    if (domains.length > 0) {
+      selectOverrideDomain(domains[0])
+    }
+  })
+
+  $effect(() => {
+    const availableDomains = domains
+    if (!Array.isArray(availableDomains) || availableDomains.length === 0) {
+      return
+    }
+
+    if (!overrideDomain || !availableDomains.includes(overrideDomain)) {
+      selectOverrideDomain(availableDomains[0])
+    }
+  })
+
   function buildAlertPreview(rows, options = {}) {
     const domains = Array.isArray(rows) ? rows : []
     const totalDomains = domains.length
@@ -114,6 +589,112 @@
     const capIsEnabled = Boolean(options.capEnabled)
     const capLimit = Math.max(1, Math.round(toNumber(options.maxAlertsPerDay, 30)))
     const horizonDays = 7
+    const domainOverridesState = options.domainOverrides && typeof options.domainOverrides === 'object'
+      ? options.domainOverrides
+      : {}
+    const lifecycleByDomain = options.lifecycleByDomain && typeof options.lifecycleByDomain === 'object'
+      ? options.lifecycleByDomain
+      : {}
+
+    function getLifecycleState(domain) {
+      const key = String(domain ?? '').trim()
+      const raw = lifecycleByDomain?.[key]
+      if (!raw || typeof raw !== 'object') {
+        return { status: 'active', untilMs: null, untilIso: null }
+      }
+
+      return {
+        status: String(raw.status ?? 'active').trim().toLowerCase(),
+        untilMs: raw.untilMs ?? null,
+        untilIso: raw.untilIso ?? null,
+      }
+    }
+
+    function lifecycleSuppression(domain) {
+      const state = getLifecycleState(domain)
+      const nowMs = Date.now()
+
+      if (state.status === 'resolved') {
+        return { suppressed: true, reason: 'Suppressed because this alert is marked resolved.' }
+      }
+
+      if ((state.status === 'acknowledged' || state.status === 'snoozed') && state.untilMs && state.untilMs > nowMs) {
+        const untilLabel = state.untilIso ? formatHistoryTime(state.untilIso) : 'later'
+        const prefix = state.status === 'acknowledged' ? 'Acknowledged' : 'Snoozed'
+        return { suppressed: true, reason: `${prefix} until ${untilLabel}.` }
+      }
+
+      return { suppressed: false, reason: null }
+    }
+
+    function getDomainOverrideState(domain) {
+      const raw = domainOverridesState?.[domain]
+      if (!raw || typeof raw !== 'object') {
+        return null
+      }
+
+      return raw
+    }
+
+    function isQuietHoursSuppressed(override) {
+      if (!override || !override.quiet_hours_enabled) {
+        return false
+      }
+
+      const start = clampNumber(toNumber(override.quiet_start_hour, 22), 0, 23)
+      const end = clampNumber(toNumber(override.quiet_end_hour, 6), 0, 23)
+      const currentHour = new Date().getHours()
+
+      if (start === end) {
+        return true
+      }
+
+      if (start < end) {
+        return currentHour >= start && currentHour < end
+      }
+
+      return currentHour >= start || currentHour < end
+    }
+
+    function isDomainSuppressed(row) {
+      const lifecycle = lifecycleSuppression(row?.domain)
+      if (lifecycle.suppressed) {
+        return lifecycle
+      }
+
+      const override = getDomainOverrideState(row?.domain)
+      if (!override) {
+        return { suppressed: false, reason: null }
+      }
+
+      if (String(override.mode) === 'force_off') {
+        return { suppressed: true, reason: 'Suppressed by per-domain force-off override' }
+      }
+
+      if (isQuietHoursSuppressed(override)) {
+        return { suppressed: true, reason: 'Suppressed during configured quiet hours' }
+      }
+
+      return { suppressed: false, reason: null }
+    }
+
+    function resolveAnomalyThreshold(row) {
+      const override = getDomainOverrideState(row?.domain)
+      if (override?.min_anomaly_score == null || override.min_anomaly_score === '') {
+        return anomalyThreshold
+      }
+
+      return clampNumber(toNumber(override.min_anomaly_score, anomalyThreshold), 0, 100)
+    }
+
+    function resolveIncidentThreshold(row) {
+      const override = getDomainOverrideState(row?.domain)
+      if (override?.min_incident_probability == null || override.min_incident_probability === '') {
+        return incidentThreshold
+      }
+
+      return clampNumber(toNumber(override.min_incident_probability, incidentThreshold), 0, 1)
+    }
 
     function projectedIncidentProbability(row, dayOffset = 0) {
       const baseIncident = toNumber(row?.forecast?.incident_probability, 0)
@@ -156,30 +737,60 @@
       {
         key: 'anomaly',
         shortLabel: 'Anomaly score',
-        label: `Anomaly score >= ${Math.round(anomalyThreshold)}`,
+        label: `Anomaly score >= base ${Math.round(anomalyThreshold)} (domain overrides apply)`,
         enabled: true,
-        matches: (row, dayOffset = 0) => projectedAnomalyScore(row, dayOffset) >= anomalyThreshold,
+        matches: (row, dayOffset = 0) => {
+          const suppression = isDomainSuppressed(row)
+          if (suppression.suppressed) {
+            return false
+          }
+
+          const threshold = resolveAnomalyThreshold(row)
+          return projectedAnomalyScore(row, dayOffset) >= threshold
+        },
       },
       {
         key: 'incident_probability',
         shortLabel: 'Incident risk',
-        label: `Incident probability >= ${Math.round(incidentThreshold * 100)}%`,
+        label: `Incident probability >= base ${Math.round(incidentThreshold * 100)}% (domain overrides apply)`,
         enabled: true,
-        matches: (row, dayOffset = 0) => projectedIncidentProbability(row, dayOffset) >= incidentThreshold,
+        matches: (row, dayOffset = 0) => {
+          const suppression = isDomainSuppressed(row)
+          if (suppression.suppressed) {
+            return false
+          }
+
+          const threshold = resolveIncidentThreshold(row)
+          return projectedIncidentProbability(row, dayOffset) >= threshold
+        },
       },
       {
         key: 'new_risky_sources',
         shortLabel: 'New risky source',
         label: 'New risky source signatures detected',
         enabled: Boolean(options.sendOnNewRiskySource),
-        matches: (row) => Array.isArray(row?.new_risky_sources) && row.new_risky_sources.length > 0,
+        matches: (row) => {
+          const suppression = isDomainSuppressed(row)
+          if (suppression.suppressed) {
+            return false
+          }
+
+          return Array.isArray(row?.new_risky_sources) && row.new_risky_sources.length > 0
+        },
       },
       {
         key: 'policy_advice',
         shortLabel: 'Policy advisor',
         label: 'Policy advisor suggests a policy change',
         enabled: Boolean(options.sendOnPolicyAdvice),
-        matches: (row) => isActionablePolicyRecommendation(row?.policy_advisor?.recommendation),
+        matches: (row) => {
+          const suppression = isDomainSuppressed(row)
+          if (suppression.suppressed) {
+            return false
+          }
+
+          return isActionablePolicyRecommendation(row?.policy_advisor?.recommendation)
+        },
       },
     ]
 
@@ -205,17 +816,37 @@
 
     const domainBreakdown = domains
       .map((row) => {
-        const reasons = triggerStats
+        const suppression = isDomainSuppressed(row)
+        const overrideState = getDomainOverrideState(row?.domain)
+        const lifecycleState = getLifecycleState(row?.domain)
+
+        let reasons = triggerStats
           .filter((trigger) => trigger.enabled && trigger.matches(row, 0))
           .map((trigger) => ({
             key: trigger.key,
             shortLabel: trigger.shortLabel,
           }))
 
+        if (!suppression.suppressed && lifecycleState.status === 'escalated') {
+          reasons = [...reasons, {
+            key: 'escalated_case',
+            shortLabel: 'Escalated case',
+          }]
+        }
+
+        if (!suppression.suppressed && String(overrideState?.mode) === 'force_on' && reasons.length === 0) {
+          reasons = [...reasons, {
+            key: 'force_on',
+            shortLabel: 'Force-on override',
+          }]
+        }
+
         return {
           domain: row?.domain ?? 'Unknown domain',
           reasons,
           reasonCount: reasons.length,
+          lifecycleStatus: lifecycleState.status,
+          suppressionReason: suppression.reason,
         }
       })
       .sort((a, b) => b.reasonCount - a.reasonCount || a.domain.localeCompare(b.domain))
@@ -225,6 +856,7 @@
       .slice(0, 12)
 
     const domainsWithAlerts = domainBreakdown.filter((entry) => entry.reasonCount > 0).length
+    const suppressedDomains = domainBreakdown.filter((entry) => entry.suppressionReason).length
     const domainsClear = Math.max(0, totalDomains - domainsWithAlerts)
     const totalTriggerEvents = domainBreakdown.reduce(
       (count, entry) => count + entry.reasonCount,
@@ -357,6 +989,7 @@
     return {
       totalDomains,
       domainsWithAlerts,
+      suppressedDomains,
       domainsClear,
       totalTriggerEvents,
       estimatedVolumeLabel,
@@ -371,6 +1004,7 @@
       peakProjectedDay: peakTimelineRow?.dayLabel ?? '--',
       timelineRows,
       triggerStats,
+      domainBreakdown,
       activeDomainBreakdown,
     }
   }
@@ -488,6 +1122,29 @@
         </article>
       </div>
 
+      <div class="lifecycle-summary-grid" aria-label="Alert operations status summary">
+        <article>
+          <p>Active</p>
+          <strong>{formatCount(lifecycleSummary.active)}</strong>
+        </article>
+        <article>
+          <p>Acknowledged</p>
+          <strong>{formatCount(lifecycleSummary.acknowledged)}</strong>
+        </article>
+        <article>
+          <p>Snoozed</p>
+          <strong>{formatCount(lifecycleSummary.snoozed)}</strong>
+        </article>
+        <article>
+          <p>Escalated</p>
+          <strong>{formatCount(lifecycleSummary.escalated)}</strong>
+        </article>
+        <article>
+          <p>Resolved</p>
+          <strong>{formatCount(lifecycleSummary.resolved)}</strong>
+        </article>
+      </div>
+
       <label class="domain-filter">
         <span class="field-label">Filter domain</span>
         <select bind:value={domainFilter}>
@@ -497,6 +1154,68 @@
           {/each}
         </select>
       </label>
+
+      <section class="override-panel" aria-label="Per-domain alert overrides">
+        <h3>Per-domain overrides and quiet hours</h3>
+
+        <label>
+          <span class="field-label">Override domain</span>
+          <select value={overrideDomain} onchange={(event) => selectOverrideDomain(event.currentTarget.value)}>
+            {#if domains.length === 0}
+              <option value="">No domains available</option>
+            {:else}
+              {#each domains as domain}
+                <option value={domain}>{domain}</option>
+              {/each}
+            {/if}
+          </select>
+        </label>
+
+        <label>
+          <span class="field-label">Mode</span>
+          <select bind:value={overrideMode}>
+            <option value="inherit">Inherit global settings</option>
+            <option value="force_on">Force on for this domain</option>
+            <option value="force_off">Force off for this domain</option>
+          </select>
+        </label>
+
+        <div class="field-row">
+          <label>
+            <span class="field-label">Override anomaly score</span>
+            <input type="number" min="0" max="100" bind:value={overrideMinAnomaly} placeholder="inherit" />
+          </label>
+          <label>
+            <span class="field-label">Override incident probability</span>
+            <input type="number" min="0" max="1" step="0.01" bind:value={overrideMinIncident} placeholder="inherit" />
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={quietHoursEnabled} />
+          <span>Enable quiet hours for this domain</span>
+        </label>
+
+        <div class="field-row">
+          <label>
+            <span class="field-label">Quiet start hour</span>
+            <input type="number" min="0" max="23" bind:value={quietStartHour} disabled={!quietHoursEnabled} />
+          </label>
+          <label>
+            <span class="field-label">Quiet end hour</span>
+            <input type="number" min="0" max="23" bind:value={quietEndHour} disabled={!quietHoursEnabled} />
+          </label>
+        </div>
+
+        <div class="override-actions">
+          <button type="button" class="action-btn secondary-btn" onclick={saveOverrideForDomain} disabled={!overrideDomain}>
+            Save override
+          </button>
+          <button type="button" class="action-btn secondary-btn" onclick={clearOverrideForDomain} disabled={!overrideDomain}>
+            Clear override
+          </button>
+        </div>
+      </section>
     </section>
   </div>
 
@@ -508,9 +1227,14 @@
           Green means no alert would be sent. Red means this domain would trigger an alert right now using your current draft settings.
         </p>
       </div>
-      <span class={`preview-mode ${enabled ? 'enabled' : 'simulated'}`}>
-        {enabled ? 'Alerting enabled' : 'Simulation mode (email off)'}
-      </span>
+      <div class="preview-header-actions">
+        <span class={`preview-mode ${enabled ? 'enabled' : 'simulated'}`}>
+          {enabled ? 'Alerting enabled' : 'Simulation mode (email off)'}
+        </span>
+        <button type="button" class="action-btn secondary-btn" onclick={runDeliverySimulation}>
+          Simulate delivery
+        </button>
+      </div>
     </div>
 
     <div class="simulator-grid" aria-label="Alert volume simulator">
@@ -575,6 +1299,10 @@
         <article class="preview-stat stat-clear">
           <p>Domains currently clear</p>
           <strong>{formatCount(alertPreview.domainsClear)}</strong>
+        </article>
+        <article class="preview-stat stat-muted">
+          <p>Domains suppressed</p>
+          <strong>{formatCount(alertPreview.suppressedDomains)}</strong>
         </article>
         <article class="preview-stat stat-volume">
           <p>{alertPreview.estimatedVolumeLabel}</p>
@@ -716,6 +1444,57 @@
     {/if}
   </section>
 
+  <section class="history-panel" aria-label="Alert delivery inbox">
+    <div class="history-head">
+      <div>
+        <h2>Alert delivery inbox</h2>
+        <p class="history-copy">Track simulated send outcomes, failures, and suppressions to tune alert behavior.</p>
+      </div>
+      <div class="history-actions">
+        <select bind:value={historyOutcomeFilter}>
+          <option value="all">All outcomes</option>
+          <option value="sent">Sent</option>
+          <option value="failed">Failed</option>
+          <option value="suppressed">Suppressed</option>
+        </select>
+        <button type="button" class="action-btn secondary-btn" onclick={clearAlertHistory}>
+          Clear inbox
+        </button>
+      </div>
+    </div>
+
+    {#if filteredAlertHistory.length === 0}
+      <p class="history-empty">No alert activity recorded yet. Run "Simulate delivery" to generate sample delivery outcomes.</p>
+    {:else}
+      <div class="history-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Domain</th>
+              <th>Outcome</th>
+              <th>Triggers</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each filteredAlertHistory as entry}
+              <tr>
+                <td>{formatHistoryTime(entry.created_at)}</td>
+                <td>{entry.domain}</td>
+                <td>
+                  <span class={`history-badge ${entry.outcome}`}>{entry.outcome}</span>
+                </td>
+                <td>{entry.trigger_summary}</td>
+                <td>{entry.reason}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
   {#if loading}
     <div class="loading">Loading alerting insights...</div>
   {:else if filteredInsights.length === 0}
@@ -723,6 +1502,7 @@
   {:else}
     <section class="insight-list">
       {#each filteredInsights as row}
+        {@const lifecycleState = lifecycleStateForDomain(row.domain)}
         <article class="insight-card">
           <header>
             <div>
@@ -733,6 +1513,39 @@
               {row.anomaly?.level ?? 'healthy'} · score {formatFloat(row.anomaly?.score, 0)}
             </span>
           </header>
+
+          <section class="lifecycle-panel" aria-label={`Lifecycle controls for ${row.domain}`}>
+            <div class="lifecycle-status-row">
+              <span class={`lifecycle-badge ${lifecycleState.status}`}>{lifecycleStatusLabel(lifecycleState)}</span>
+              {#if lifecycleSnoozeLabel(lifecycleState)}
+                <span class="lifecycle-until">{lifecycleSnoozeLabel(lifecycleState)}</span>
+              {/if}
+            </div>
+
+            <div class="lifecycle-actions-row">
+              <button class="lifecycle-btn" onclick={() => acknowledgeDomainAlert(row.domain)}>
+                Acknowledge {ALERT_ACK_HOURS}h
+              </button>
+              <button class="lifecycle-btn" onclick={() => snoozeDomainAlert(row.domain, 24)}>
+                Snooze 24h
+              </button>
+              <button class="lifecycle-btn" onclick={() => snoozeDomainAlert(row.domain, 72)}>
+                Snooze 72h
+              </button>
+              <button class="lifecycle-btn" onclick={() => escalateDomainAlert(row.domain)}>
+                Escalate
+              </button>
+              {#if lifecycleState.status === 'resolved'}
+                <button class="lifecycle-btn" onclick={() => reopenDomainAlert(row.domain)}>
+                  Reopen
+                </button>
+              {:else}
+                <button class="lifecycle-btn" onclick={() => resolveDomainAlert(row.domain)}>
+                  Resolve
+                </button>
+              {/if}
+            </div>
+          </section>
 
           <div class="insight-columns">
             <section>
@@ -931,6 +1744,34 @@
     font-size: 1.2rem;
   }
 
+  .lifecycle-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 0.42rem;
+  }
+
+  .lifecycle-summary-grid article {
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 0.46rem;
+    background: #f8fafc;
+  }
+
+  .lifecycle-summary-grid p {
+    color: #64748b;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+
+  .lifecycle-summary-grid strong {
+    display: block;
+    margin-top: 0.18rem;
+    color: #0f172a;
+    font-size: 0.96rem;
+  }
+
   .critical-text {
     color: #b91c1c;
   }
@@ -943,6 +1784,21 @@
     display: grid;
     gap: 0.2rem;
     margin-top: 0.2rem;
+  }
+
+  .override-panel {
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    background: #f8fafc;
+    padding: 0.62rem;
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .override-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
   }
 
   .preview-panel {
@@ -960,6 +1816,13 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 0.8rem;
+  }
+
+  .preview-header-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    align-items: flex-end;
   }
 
   .preview-copy {
@@ -1067,7 +1930,7 @@
 
   .preview-summary-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0.55rem;
   }
 
@@ -1099,6 +1962,10 @@
 
   .preview-stat.stat-clear strong {
     color: #166534;
+  }
+
+  .preview-stat.stat-muted strong {
+    color: #475569;
   }
 
   .preview-legend {
@@ -1413,6 +2280,115 @@
     color: #9a3412;
   }
 
+  .trigger-tag.reason-force_on {
+    background: #dbeafe;
+    color: #1d4ed8;
+  }
+
+  .trigger-tag.reason-escalated_case {
+    background: #ede9fe;
+    color: #5b21b6;
+  }
+
+  .history-panel {
+    margin: 0 1.5rem;
+    border: 1px solid #dbe7f3;
+    border-radius: 14px;
+    background: #ffffff;
+    padding: 0.85rem;
+    display: grid;
+    gap: 0.55rem;
+  }
+
+  .history-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.6rem;
+  }
+
+  .history-copy {
+    margin-top: 0.18rem;
+    color: #64748b;
+    font-size: 0.8rem;
+  }
+
+  .history-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .history-actions select {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 0.8rem;
+    padding: 0.3rem 0.38rem;
+  }
+
+  .history-empty {
+    border: 1px dashed #cbd5e1;
+    border-radius: 10px;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 0.82rem;
+    padding: 0.75rem;
+  }
+
+  .history-scroll {
+    overflow-x: auto;
+  }
+
+  .history-scroll table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 720px;
+  }
+
+  .history-scroll th,
+  .history-scroll td {
+    text-align: left;
+    padding: 0.56rem 0.6rem;
+    border-top: 1px solid #e2e8f0;
+    color: #334155;
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+
+  .history-scroll th {
+    border-top: none;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #64748b;
+  }
+
+  .history-badge {
+    border-radius: 999px;
+    padding: 0.18rem 0.52rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .history-badge.sent {
+    background: #dcfce7;
+    color: #166534;
+  }
+
+  .history-badge.failed {
+    background: #fee2e2;
+    color: #b91c1c;
+  }
+
+  .history-badge.suppressed {
+    background: #e2e8f0;
+    color: #334155;
+  }
+
   .loading,
   .empty-state {
     margin: 0 1.5rem;
@@ -1457,6 +2433,79 @@
     color: #475569;
     font-size: 0.86rem;
     line-height: 1.4;
+  }
+
+  .lifecycle-panel {
+    border: 1px solid #dbe7f3;
+    border-radius: 10px;
+    background: #f8fafc;
+    padding: 0.55rem;
+    display: grid;
+    gap: 0.45rem;
+  }
+
+  .lifecycle-status-row {
+    display: flex;
+    align-items: center;
+    gap: 0.42rem;
+    flex-wrap: wrap;
+  }
+
+  .lifecycle-badge {
+    border-radius: 999px;
+    padding: 0.18rem 0.52rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .lifecycle-badge.active {
+    background: #dcfce7;
+    color: #166534;
+  }
+
+  .lifecycle-badge.acknowledged,
+  .lifecycle-badge.snoozed {
+    background: #fef3c7;
+    color: #92400e;
+  }
+
+  .lifecycle-badge.escalated {
+    background: #ede9fe;
+    color: #5b21b6;
+  }
+
+  .lifecycle-badge.resolved {
+    background: #e2e8f0;
+    color: #334155;
+  }
+
+  .lifecycle-until {
+    color: #475569;
+    font-size: 0.76rem;
+    font-weight: 620;
+  }
+
+  .lifecycle-actions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .lifecycle-btn {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 0.76rem;
+    font-weight: 620;
+    padding: 0.26rem 0.5rem;
+    cursor: pointer;
+  }
+
+  .lifecycle-btn:hover {
+    background: #e2e8f0;
   }
 
   .level-badge {
@@ -1538,6 +2587,10 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    .preview-header-actions {
+      align-items: flex-start;
+    }
+
     .timeline-row-counts {
       grid-template-columns: 1fr;
     }
@@ -1554,12 +2607,23 @@
     .insight-columns {
       grid-template-columns: 1fr;
     }
+
+    .history-head {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .history-actions {
+      width: 100%;
+      flex-wrap: wrap;
+    }
   }
 
   @media (max-width: 720px) {
     .section-header,
     .alert-grid,
     .preview-panel,
+    .history-panel,
     .insight-list,
     .loading,
     .empty-state,
@@ -1577,6 +2641,7 @@
 
     .alert-grid,
     .preview-panel,
+    .history-panel,
     .insight-list {
       margin-inline: 0;
       padding-inline: 1rem;

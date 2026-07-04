@@ -51,6 +51,45 @@ def _to_int(value, default=None):
         return default
 
 
+def _parse_datetime(value):
+    if value in (None, ""):
+        return None
+
+    if isinstance(value, datetime):
+        return value
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
+
+
+def _domain_time_predicates(start_ts=None, end_ts=None, column_expr="ifNull(r.date_begin, 0)"):
+    clauses = []
+
+    start_value = _to_int(start_ts, default=None)
+    if start_value is not None:
+        clauses.append(f"{column_expr} >= {start_value}")
+
+    end_value = _to_int(end_ts, default=None)
+    if end_value is not None:
+        clauses.append(f"{column_expr} <= {end_value}")
+
+    return clauses
+
+
 def _env_flag(name, default=False):
     raw = os.environ.get(name)
     if raw is None:
@@ -254,6 +293,81 @@ def _create_tables(client):
             updated_at DateTime DEFAULT now()
         ) ENGINE = ReplacingMergeTree(updated_at)
         ORDER BY (id)
+        """
+    )
+
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS queue_workflow (
+            domain String,
+            owner Nullable(String),
+            status String,
+            notes Nullable(String),
+            snoozed_until Nullable(DateTime),
+            updated_by Nullable(String),
+            is_deleted UInt8 DEFAULT 0,
+            updated_at DateTime DEFAULT now()
+        ) ENGINE = ReplacingMergeTree(updated_at)
+        ORDER BY (domain)
+        """
+    )
+
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS domain_investigation_checklists (
+            domain String,
+            state_json String,
+            updated_by Nullable(String),
+            is_deleted UInt8 DEFAULT 0,
+            updated_at DateTime DEFAULT now()
+        ) ENGINE = ReplacingMergeTree(updated_at)
+        ORDER BY (domain)
+        """
+    )
+
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS source_trust_overrides (
+            source_ip String,
+            trust String,
+            updated_by Nullable(String),
+            is_deleted UInt8 DEFAULT 0,
+            updated_at DateTime DEFAULT now()
+        ) ENGINE = ReplacingMergeTree(updated_at)
+        ORDER BY (source_ip)
+        """
+    )
+
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS alerting_domain_overrides (
+            domain String,
+            mode String,
+            min_anomaly_score Nullable(Float64),
+            min_incident_probability Nullable(Float64),
+            quiet_hours_enabled UInt8,
+            quiet_start_hour Nullable(Int32),
+            quiet_end_hour Nullable(Int32),
+            updated_by Nullable(String),
+            is_deleted UInt8 DEFAULT 0,
+            updated_at DateTime DEFAULT now()
+        ) ENGINE = ReplacingMergeTree(updated_at)
+        ORDER BY (domain)
+        """
+    )
+
+    client.command(
+        """
+        CREATE TABLE IF NOT EXISTS alert_delivery_events (
+            id UInt64,
+            created_at DateTime,
+            domain Nullable(String),
+            outcome String,
+            trigger_summary Nullable(String),
+            reason Nullable(String),
+            metadata_json String
+        ) ENGINE = MergeTree()
+        ORDER BY (created_at, id)
         """
     )
 
@@ -466,6 +580,481 @@ def upsert_alerting_settings(conn, data):
     return get_alerting_settings(conn)
 
 
+def get_queue_workflow(conn):
+    rows = _query_rows(
+        conn,
+        """
+        SELECT *
+        FROM (
+            SELECT
+                domain,
+                argMax(owner, updated_at) AS owner,
+                argMax(status, updated_at) AS status,
+                argMax(notes, updated_at) AS notes,
+                argMax(snoozed_until, updated_at) AS snoozed_until,
+                argMax(updated_by, updated_at) AS updated_by,
+                argMax(is_deleted, updated_at) AS is_deleted,
+                max(updated_at) AS latest_updated_at
+            FROM queue_workflow
+            GROUP BY domain
+        )
+        WHERE is_deleted = 0
+        ORDER BY domain
+        """
+    )
+
+    return {
+        row["domain"]: {
+            "owner": row.get("owner") or "",
+            "status": row.get("status") or "new",
+            "notes": row.get("notes") or "",
+            "snoozed_until": row.get("snoozed_until"),
+            "updated_by": row.get("updated_by"),
+            "updated_at": row.get("latest_updated_at"),
+        }
+        for row in rows
+        if row.get("domain")
+    }
+
+
+def upsert_queue_workflow_entry(conn, domain, data):
+    if not domain:
+        return
+
+    snoozed_until = _parse_datetime(data.get("snoozed_until"))
+
+    conn.client.insert(
+        "queue_workflow",
+        [[
+            domain,
+            data.get("owner"),
+            data.get("status") or "new",
+            data.get("notes"),
+            snoozed_until,
+            data.get("updated_by"),
+            0,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "owner",
+            "status",
+            "notes",
+            "snoozed_until",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def delete_queue_workflow_entry(conn, domain, updated_by=None):
+    if not domain:
+        return
+
+    conn.client.insert(
+        "queue_workflow",
+        [[
+            domain,
+            None,
+            "deleted",
+            None,
+            None,
+            updated_by,
+            1,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "owner",
+            "status",
+            "notes",
+            "snoozed_until",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def get_domain_investigation_checklists(conn):
+    rows = _query_rows(
+        conn,
+        """
+        SELECT *
+        FROM (
+            SELECT
+                domain,
+                argMax(state_json, updated_at) AS state_json,
+                argMax(updated_by, updated_at) AS updated_by,
+                argMax(is_deleted, updated_at) AS is_deleted,
+                max(updated_at) AS latest_updated_at
+            FROM domain_investigation_checklists
+            GROUP BY domain
+        )
+        WHERE is_deleted = 0
+        ORDER BY domain
+        """
+    )
+
+    entries = {}
+    for row in rows:
+        domain = row.get("domain")
+        if not domain:
+            continue
+
+        state = {}
+        raw_state = row.get("state_json")
+        if isinstance(raw_state, str) and raw_state.strip():
+            try:
+                parsed = json.loads(raw_state)
+                if isinstance(parsed, dict):
+                    state = parsed
+            except json.JSONDecodeError:
+                state = {}
+
+        entries[domain] = {
+            "state": state,
+            "updated_by": row.get("updated_by"),
+            "updated_at": row.get("latest_updated_at"),
+        }
+
+    return entries
+
+
+def upsert_domain_investigation_checklist(conn, domain, state, updated_by=None):
+    if not domain:
+        return
+
+    normalized_state = state if isinstance(state, dict) else {}
+    state_json = json.dumps(normalized_state, separators=(",", ":"))
+
+    conn.client.insert(
+        "domain_investigation_checklists",
+        [[
+            domain,
+            state_json,
+            updated_by,
+            0,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "state_json",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def delete_domain_investigation_checklist(conn, domain, updated_by=None):
+    if not domain:
+        return
+
+    conn.client.insert(
+        "domain_investigation_checklists",
+        [[
+            domain,
+            "{}",
+            updated_by,
+            1,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "state_json",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def get_source_trust_overrides(conn):
+    rows = _query_rows(
+        conn,
+        """
+        SELECT *
+        FROM (
+            SELECT
+                source_ip,
+                argMax(trust, updated_at) AS trust,
+                argMax(updated_by, updated_at) AS updated_by,
+                argMax(is_deleted, updated_at) AS is_deleted,
+                max(updated_at) AS latest_updated_at
+            FROM source_trust_overrides
+            GROUP BY source_ip
+        )
+        WHERE is_deleted = 0
+        ORDER BY source_ip
+        """
+    )
+
+    return {
+        row["source_ip"]: {
+            "trust": row.get("trust") or "unknown",
+            "updated_by": row.get("updated_by"),
+            "updated_at": row.get("latest_updated_at"),
+        }
+        for row in rows
+        if row.get("source_ip")
+    }
+
+
+def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
+    if not source_ip:
+        return
+
+    conn.client.insert(
+        "source_trust_overrides",
+        [[
+            source_ip,
+            trust or "unknown",
+            updated_by,
+            0,
+            _utc_now(),
+        ]],
+        column_names=[
+            "source_ip",
+            "trust",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def delete_source_trust_override(conn, source_ip, updated_by=None):
+    if not source_ip:
+        return
+
+    conn.client.insert(
+        "source_trust_overrides",
+        [[
+            source_ip,
+            "unknown",
+            updated_by,
+            1,
+            _utc_now(),
+        ]],
+        column_names=[
+            "source_ip",
+            "trust",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def get_alerting_domain_overrides(conn):
+    rows = _query_rows(
+        conn,
+        """
+        SELECT *
+        FROM (
+            SELECT
+                domain,
+                argMax(mode, updated_at) AS mode,
+                argMax(min_anomaly_score, updated_at) AS min_anomaly_score,
+                argMax(min_incident_probability, updated_at) AS min_incident_probability,
+                argMax(quiet_hours_enabled, updated_at) AS quiet_hours_enabled,
+                argMax(quiet_start_hour, updated_at) AS quiet_start_hour,
+                argMax(quiet_end_hour, updated_at) AS quiet_end_hour,
+                argMax(updated_by, updated_at) AS updated_by,
+                argMax(is_deleted, updated_at) AS is_deleted,
+                max(updated_at) AS latest_updated_at
+            FROM alerting_domain_overrides
+            GROUP BY domain
+        )
+        WHERE is_deleted = 0
+        ORDER BY domain
+        """
+    )
+
+    return {
+        row["domain"]: {
+            "mode": row.get("mode") or "inherit",
+            "min_anomaly_score": row.get("min_anomaly_score"),
+            "min_incident_probability": row.get("min_incident_probability"),
+            "quiet_hours_enabled": bool(_to_int(row.get("quiet_hours_enabled"), default=0)),
+            "quiet_start_hour": _to_int(row.get("quiet_start_hour"), default=22),
+            "quiet_end_hour": _to_int(row.get("quiet_end_hour"), default=6),
+            "updated_by": row.get("updated_by"),
+            "updated_at": row.get("latest_updated_at"),
+        }
+        for row in rows
+        if row.get("domain")
+    }
+
+
+def upsert_alerting_domain_override(conn, domain, data):
+    if not domain:
+        return
+
+    min_anomaly_score = data.get("min_anomaly_score")
+    if min_anomaly_score is not None:
+        try:
+            min_anomaly_score = float(min_anomaly_score)
+        except (TypeError, ValueError):
+            min_anomaly_score = None
+
+    min_incident_probability = data.get("min_incident_probability")
+    if min_incident_probability is not None:
+        try:
+            min_incident_probability = float(min_incident_probability)
+        except (TypeError, ValueError):
+            min_incident_probability = None
+
+    conn.client.insert(
+        "alerting_domain_overrides",
+        [[
+            domain,
+            data.get("mode") or "inherit",
+            min_anomaly_score,
+            min_incident_probability,
+            1 if data.get("quiet_hours_enabled") else 0,
+            _to_int(data.get("quiet_start_hour"), default=22),
+            _to_int(data.get("quiet_end_hour"), default=6),
+            data.get("updated_by"),
+            0,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "mode",
+            "min_anomaly_score",
+            "min_incident_probability",
+            "quiet_hours_enabled",
+            "quiet_start_hour",
+            "quiet_end_hour",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def delete_alerting_domain_override(conn, domain, updated_by=None):
+    if not domain:
+        return
+
+    conn.client.insert(
+        "alerting_domain_overrides",
+        [[
+            domain,
+            "inherit",
+            None,
+            None,
+            0,
+            None,
+            None,
+            updated_by,
+            1,
+            _utc_now(),
+        ]],
+        column_names=[
+            "domain",
+            "mode",
+            "min_anomaly_score",
+            "min_incident_probability",
+            "quiet_hours_enabled",
+            "quiet_start_hour",
+            "quiet_end_hour",
+            "updated_by",
+            "is_deleted",
+            "updated_at",
+        ],
+    )
+
+
+def get_alert_delivery_events(conn, limit=250, outcome=None):
+    safe_limit = max(1, min(int(limit), 500))
+
+    filters = []
+    if outcome:
+        filters.append(f"outcome = {_quote(outcome)}")
+
+    where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
+
+    rows = _query_rows(
+        conn,
+        f"""
+        SELECT id, created_at, domain, outcome, trigger_summary, reason, metadata_json
+        FROM alert_delivery_events
+        {where_clause}
+        ORDER BY id DESC
+        LIMIT {safe_limit}
+        """
+    )
+
+    events = []
+    for row in rows:
+        metadata = {}
+        raw_metadata = row.get("metadata_json")
+        if raw_metadata:
+            try:
+                parsed = json.loads(raw_metadata)
+                if isinstance(parsed, dict):
+                    metadata = parsed
+            except json.JSONDecodeError:
+                metadata = {}
+
+        events.append({
+            "id": row.get("id"),
+            "created_at": row.get("created_at"),
+            "domain": row.get("domain"),
+            "outcome": row.get("outcome") or "sent",
+            "trigger_summary": row.get("trigger_summary"),
+            "reason": row.get("reason"),
+            "metadata": metadata,
+        })
+
+    return events
+
+
+def append_alert_delivery_events(conn, entries):
+    if not isinstance(entries, list) or len(entries) == 0:
+        return
+
+    next_event_id = _next_id(conn, "alert_delivery_events")
+    rows = []
+
+    for index, entry in enumerate(entries):
+        item = entry if isinstance(entry, dict) else {}
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        created_at = _parse_datetime(item.get("created_at")) or _utc_now()
+
+        rows.append([
+            next_event_id + index,
+            created_at,
+            item.get("domain"),
+            str(item.get("outcome") or "sent"),
+            item.get("trigger_summary"),
+            item.get("reason"),
+            json.dumps(metadata, separators=(",", ":")),
+        ])
+
+    conn.client.insert(
+        "alert_delivery_events",
+        rows,
+        column_names=[
+            "id",
+            "created_at",
+            "domain",
+            "outcome",
+            "trigger_summary",
+            "reason",
+            "metadata_json",
+        ],
+    )
+
+
+def clear_alert_delivery_events(conn):
+    conn.client.command("TRUNCATE TABLE alert_delivery_events")
+
+
 def get_domain_daily_metrics(conn, lookback_days=120):
     safe_days = max(14, min(_to_int(lookback_days, default=120), 1825))
     return _query_rows(
@@ -580,6 +1169,18 @@ def get_overview_rows(conn):
                 AND ifNull(rc.dkim_alignment, 'fail') != 'pass'
                 AND ifNull(rc.spf_alignment, 'fail') != 'pass'
             ) AS failing_source_count,
+            argMaxIf(
+                coalesce(nullIf(rc.source_ip, ''), '__unknown__'),
+                ifNull(rc.count, 0),
+                ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                AND ifNull(rc.spf_alignment, 'fail') != 'pass'
+            ) AS top_failing_source_ip,
+            argMaxIf(
+                coalesce(nullIf(rc.header_from, ''), nullIf(rc.envelope_from, ''), '__unknown__'),
+                ifNull(rc.count, 0),
+                ifNull(rc.dkim_alignment, 'fail') != 'pass'
+                AND ifNull(rc.spf_alignment, 'fail') != 'pass'
+            ) AS top_failing_sender,
             argMax(r.policy_p, tuple(ifNull(r.date_end, 0), r.id)) AS policy_p,
             argMax(r.policy_sp, tuple(ifNull(r.date_end, 0), r.id)) AS policy_sp,
             argMax(r.policy_pct, tuple(ifNull(r.date_end, 0), r.id)) AS policy_pct,
@@ -598,11 +1199,21 @@ def get_overview_rows(conn):
     )
 
 
-def get_domain_summary(conn, domain):
+def get_domain_summary(conn, domain, start_ts=None, end_ts=None):
     domain_q = _quote(domain)
-    exists = _query_one(conn, f"SELECT id FROM reports WHERE policy_domain = {domain_q} LIMIT 1")
+    report_time_filters = _domain_time_predicates(
+        start_ts=start_ts,
+        end_ts=end_ts,
+        column_expr="ifNull(date_begin, 0)",
+    )
+    report_where_clause = " AND ".join([f"policy_domain = {domain_q}", *report_time_filters])
+
+    exists = _query_one(conn, f"SELECT id FROM reports WHERE {report_where_clause} LIMIT 1")
     if not exists:
         return {}
+
+    joined_time_filters = _domain_time_predicates(start_ts=start_ts, end_ts=end_ts)
+    joined_where_clause = " AND ".join([f"r.policy_domain = {domain_q}", *joined_time_filters])
 
     summary = _query_one(
         conn,
@@ -627,7 +1238,7 @@ def get_domain_summary(conn, domain):
             uniqExact(r.id) AS report_count
         FROM records rc
         INNER JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = {domain_q}
+        WHERE {joined_where_clause}
         """
     )
 
@@ -636,7 +1247,7 @@ def get_domain_summary(conn, domain):
         f"""
         SELECT policy_p, policy_sp, policy_pct, policy_adkim, policy_aspf
         FROM reports
-        WHERE policy_domain = {domain_q}
+        WHERE {report_where_clause}
         ORDER BY ifNull(date_end, 0) DESC, id DESC
         LIMIT 1
         """
@@ -647,8 +1258,13 @@ def get_domain_summary(conn, domain):
     return summary
 
 
-def get_domain_sources(conn, domain):
+def get_domain_sources(conn, domain, start_ts=None, end_ts=None):
     domain_q = _quote(domain)
+    where_clause = " AND ".join([
+        f"r.policy_domain = {domain_q}",
+        *_domain_time_predicates(start_ts=start_ts, end_ts=end_ts),
+    ])
+
     return _query_rows(
         conn,
         f"""
@@ -670,15 +1286,23 @@ def get_domain_sources(conn, domain):
             sum(if(ifNull(rc.disposition, 'none') = 'none', rc.count, 0)) AS none_count
         FROM records rc
         INNER JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = {domain_q}
+        WHERE {where_clause}
         GROUP BY rc.source_ip, rc.header_from, rc.envelope_from, rc.envelope_to
         ORDER BY total_count DESC
         """
     )
 
 
-def get_domain_failures(conn, domain):
+def get_domain_failures(conn, domain, start_ts=None, end_ts=None):
     domain_q = _quote(domain)
+    where_clauses = [
+        f"r.policy_domain = {domain_q}",
+        *_domain_time_predicates(start_ts=start_ts, end_ts=end_ts),
+        "ifNull(rc.dkim_alignment, 'fail') != 'pass'",
+        "ifNull(rc.spf_alignment, 'fail') != 'pass'",
+    ]
+    where_clause = " AND ".join(where_clauses)
+
     return _query_rows(
         conn,
         f"""
@@ -703,16 +1327,19 @@ def get_domain_failures(conn, domain):
             r.org_name
         FROM records rc
         INNER JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = {domain_q}
-          AND ifNull(rc.dkim_alignment, 'fail') != 'pass'
-          AND ifNull(rc.spf_alignment, 'fail') != 'pass'
+        WHERE {where_clause}
         ORDER BY r.date_begin DESC
         """
     )
 
 
-def get_failure_trend(conn, domain):
+def get_failure_trend(conn, domain, start_ts=None, end_ts=None):
     domain_q = _quote(domain)
+    where_clause = " AND ".join([
+        f"r.policy_domain = {domain_q}",
+        *_domain_time_predicates(start_ts=start_ts, end_ts=end_ts),
+    ])
+
     return _query_rows(
         conn,
         f"""
@@ -723,21 +1350,30 @@ def get_failure_trend(conn, domain):
             sum(rc.count) AS total_count
         FROM records rc
         INNER JOIN reports r ON r.id = rc.report_id
-        WHERE r.policy_domain = {domain_q}
+        WHERE {where_clause}
         GROUP BY date
         ORDER BY date ASC
         """
     )
 
 
-def get_latest_report_metadata(conn, domain):
+def get_latest_report_metadata(conn, domain, start_ts=None, end_ts=None):
     domain_q = _quote(domain)
+    where_clause = " AND ".join([
+        f"policy_domain = {domain_q}",
+        *_domain_time_predicates(
+            start_ts=start_ts,
+            end_ts=end_ts,
+            column_expr="ifNull(date_begin, 0)",
+        ),
+    ])
+
     return _query_one(
         conn,
         f"""
         SELECT org_name, email, report_id, date_begin, date_end
         FROM reports
-        WHERE policy_domain = {domain_q}
+        WHERE {where_clause}
         ORDER BY ifNull(date_end, 0) DESC, id DESC
         LIMIT 1
         """
@@ -827,7 +1463,19 @@ def upsert_ip_geo_cache(conn, source_ip, geo):
 
 
 def reset_database(conn):
-    for table_name in ("records", "reports", "ingest_runs", "ingest_events", "ip_geo_cache", "alerting_settings"):
+    for table_name in (
+        "records",
+        "reports",
+        "ingest_runs",
+        "ingest_events",
+        "ip_geo_cache",
+        "alerting_settings",
+        "queue_workflow",
+        "domain_investigation_checklists",
+        "source_trust_overrides",
+        "alerting_domain_overrides",
+        "alert_delivery_events",
+    ):
         conn.client.command(f"TRUNCATE TABLE {table_name}")
 
 
