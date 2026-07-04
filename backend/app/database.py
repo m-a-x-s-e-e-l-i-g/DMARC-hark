@@ -35,12 +35,27 @@ def report_exists(conn, report_id):
     return _module_for_connection(conn).report_exists(conn, report_id)
 
 
+def report_ids_exist(conn, report_ids):
+    module = _module_for_connection(conn)
+    return module.report_ids_exist(conn, report_ids)
+
+
 def insert_report(conn, data):
     return _module_for_connection(conn).insert_report(conn, data)
 
 
+def insert_reports_batch(conn, rows_data):
+    module = _module_for_connection(conn)
+    return module.insert_reports_batch(conn, rows_data)
+
+
 def insert_record(conn, data):
     return _module_for_connection(conn).insert_record(conn, data)
+
+
+def insert_records_batch(conn, rows_data):
+    module = _module_for_connection(conn)
+    return module.insert_records_batch(conn, rows_data)
 
 
 def get_all_domains(conn):
@@ -92,12 +107,13 @@ def get_source_trust_overrides(conn):
     return _module_for_connection(conn).get_source_trust_overrides(conn)
 
 
-def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
+def upsert_source_trust_override(conn, source_ip, trust, updated_by=None, expires_at=None):
     return _module_for_connection(conn).upsert_source_trust_override(
         conn,
         source_ip,
         trust,
         updated_by=updated_by,
+        expires_at=expires_at,
     )
 
 
@@ -117,8 +133,14 @@ def delete_alerting_domain_override(conn, domain, updated_by=None):
     return _module_for_connection(conn).delete_alerting_domain_override(conn, domain, updated_by=updated_by)
 
 
-def get_alert_delivery_events(conn, limit=250, outcome=None):
-    return _module_for_connection(conn).get_alert_delivery_events(conn, limit=limit, outcome=outcome)
+def get_alert_delivery_events(conn, limit=250, outcome=None, domain=None, event_type=None):
+    return _module_for_connection(conn).get_alert_delivery_events(
+        conn,
+        limit=limit,
+        outcome=outcome,
+        domain=domain,
+        event_type=event_type,
+    )
 
 
 def append_alert_delivery_events(conn, entries):
@@ -196,6 +218,11 @@ def update_ingest_run(conn, run_id, data):
 
 def create_ingest_event(conn, data):
     return _module_for_connection(conn).create_ingest_event(conn, data)
+
+
+def create_ingest_events_batch(conn, entries):
+    module = _module_for_connection(conn)
+    return module.create_ingest_events_batch(conn, entries)
 
 
 def get_ingest_events(conn, run_id=None, since_id=None, limit=250):

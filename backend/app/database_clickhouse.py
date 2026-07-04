@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import time
+import threading
 from datetime import datetime, timezone
 
 try:
@@ -10,6 +12,9 @@ except ImportError:  # pragma: no cover - handled at runtime when clickhouse mod
 
 
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOT_PATH_ID_TABLES = {"reports", "records", "ingest_events"}
+_HOT_PATH_ID_STATE = {}
+_HOT_PATH_ID_LOCK = threading.Lock()
 
 
 def _utc_now():
@@ -178,9 +183,37 @@ def _query_one(conn, query):
 
 
 def _next_id(conn, table_name):
-    row = _query_one_raw(conn, f"SELECT coalesce(max(id), 0) AS max_id FROM {table_name}")
-    current = _to_int(row.get("max_id") if row else 0, default=0)
-    return current + 1
+    next_ids = _next_id_batch(conn, table_name, 1)
+    return next_ids[0]
+
+
+def _id_time_seed():
+    # Keep IDs monotonic and JS-safe (< Number.MAX_SAFE_INTEGER).
+    return int(time.time_ns() // 1000)
+
+
+def _next_id_batch(conn, table_name, count):
+    if count <= 0:
+        return []
+
+    if table_name not in _HOT_PATH_ID_TABLES:
+        row = _query_one_raw(conn, f"SELECT coalesce(max(id), 0) AS max_id FROM {table_name}")
+        current = _to_int(row.get("max_id") if row else 0, default=0)
+        first_id = current + 1
+        return [first_id + offset for offset in range(count)]
+
+    with _HOT_PATH_ID_LOCK:
+        last_id = _HOT_PATH_ID_STATE.get(table_name)
+        if last_id is None:
+            row = _query_one_raw(conn, f"SELECT coalesce(max(id), 0) AS max_id FROM {table_name}")
+            persisted_max = _to_int(row.get("max_id") if row else 0, default=0)
+            last_id = max(persisted_max, _id_time_seed())
+
+        first_id = max(last_id + 1, _id_time_seed())
+        end_id = first_id + count - 1
+        _HOT_PATH_ID_STATE[table_name] = end_id
+
+    return [first_id + offset for offset in range(count)]
 
 
 def _create_tables(client):
@@ -331,6 +364,7 @@ def _create_tables(client):
             source_ip String,
             trust String,
             updated_by Nullable(String),
+            expires_at Nullable(DateTime),
             is_deleted UInt8 DEFAULT 0,
             updated_at DateTime DEFAULT now()
         ) ENGINE = ReplacingMergeTree(updated_at)
@@ -349,6 +383,7 @@ def _create_tables(client):
             quiet_start_hour Nullable(Int32),
             quiet_end_hour Nullable(Int32),
             updated_by Nullable(String),
+            expires_at Nullable(DateTime),
             is_deleted UInt8 DEFAULT 0,
             updated_at DateTime DEFAULT now()
         ) ENGINE = ReplacingMergeTree(updated_at)
@@ -408,6 +443,18 @@ def init_db(db_path=None):
     settings = _settings()
     client = _make_client(database=settings["database"])
     _create_tables(client)
+    client.command(
+        """
+        ALTER TABLE source_trust_overrides
+        ADD COLUMN IF NOT EXISTS expires_at Nullable(DateTime) AFTER updated_by
+        """
+    )
+    client.command(
+        """
+        ALTER TABLE alerting_domain_overrides
+        ADD COLUMN IF NOT EXISTS expires_at Nullable(DateTime) AFTER updated_by
+        """
+    )
     return ClickHouseConnection(client)
 
 
@@ -422,11 +469,45 @@ def report_exists(conn, report_id):
     return row is not None
 
 
+def report_ids_exist(conn, report_ids):
+    if not isinstance(report_ids, (list, tuple, set)):
+        return set()
+
+    normalized_ids = sorted({str(value).strip() for value in report_ids if str(value).strip()})
+    if not normalized_ids:
+        return set()
+
+    report_ids_q = ", ".join(_quote(report_id) for report_id in normalized_ids)
+    rows = _query_rows(
+        conn,
+        f"""
+        SELECT report_id
+        FROM reports
+        WHERE report_id IN ({report_ids_q})
+        """
+    )
+
+    return {
+        str(row["report_id"])
+        for row in rows
+        if row.get("report_id")
+    }
+
+
 def insert_report(conn, data):
-    report_id = _next_id(conn, "reports")
-    conn.client.insert(
-        "reports",
-        [[
+    report_ids = insert_reports_batch(conn, [data])
+    return report_ids[0]
+
+
+def insert_reports_batch(conn, rows_data):
+    if not rows_data:
+        return []
+
+    report_ids = _next_id_batch(conn, "reports", len(rows_data))
+    rows = []
+
+    for report_id, data in zip(report_ids, rows_data):
+        rows.append([
             report_id,
             data["policy_domain"],
             data.get("org_name"),
@@ -440,7 +521,11 @@ def insert_report(conn, data):
             data.get("policy_sp"),
             _to_int(data.get("policy_pct")),
             data.get("raw_xml"),
-        ]],
+        ])
+
+    conn.client.insert(
+        "reports",
+        rows,
         column_names=[
             "id",
             "policy_domain",
@@ -457,14 +542,23 @@ def insert_report(conn, data):
             "raw_xml",
         ],
     )
-    return report_id
+
+    return report_ids
 
 
 def insert_record(conn, data):
-    record_id = _next_id(conn, "records")
-    conn.client.insert(
-        "records",
-        [[
+    insert_records_batch(conn, [data])
+
+
+def insert_records_batch(conn, rows_data):
+    if not rows_data:
+        return
+
+    record_ids = _next_id_batch(conn, "records", len(rows_data))
+    rows = []
+
+    for record_id, data in zip(record_ids, rows_data):
+        rows.append([
             record_id,
             _to_int(data.get("report_id"), default=0),
             data.get("source_ip"),
@@ -482,7 +576,11 @@ def insert_record(conn, data):
             data.get("envelope_to"),
             data.get("override_reason_type"),
             data.get("override_reason_comment"),
-        ]],
+        ])
+
+    conn.client.insert(
+        "records",
+        rows,
         column_names=[
             "id",
             "report_id",
@@ -781,12 +879,14 @@ def get_source_trust_overrides(conn):
                 source_ip,
                 argMax(trust, updated_at) AS trust,
                 argMax(updated_by, updated_at) AS updated_by,
+                argMax(expires_at, updated_at) AS expires_at,
                 argMax(is_deleted, updated_at) AS is_deleted,
                 max(updated_at) AS latest_updated_at
             FROM source_trust_overrides
             GROUP BY source_ip
         )
         WHERE is_deleted = 0
+          AND (expires_at IS NULL OR expires_at > now())
         ORDER BY source_ip
         """
     )
@@ -796,15 +896,18 @@ def get_source_trust_overrides(conn):
             "trust": row.get("trust") or "unknown",
             "updated_by": row.get("updated_by"),
             "updated_at": row.get("latest_updated_at"),
+            "expires_at": row.get("expires_at"),
         }
         for row in rows
         if row.get("source_ip")
     }
 
 
-def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
+def upsert_source_trust_override(conn, source_ip, trust, updated_by=None, expires_at=None):
     if not source_ip:
         return
+
+    normalized_expires_at = _parse_datetime(expires_at)
 
     conn.client.insert(
         "source_trust_overrides",
@@ -812,6 +915,7 @@ def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
             source_ip,
             trust or "unknown",
             updated_by,
+            normalized_expires_at,
             0,
             _utc_now(),
         ]],
@@ -819,6 +923,7 @@ def upsert_source_trust_override(conn, source_ip, trust, updated_by=None):
             "source_ip",
             "trust",
             "updated_by",
+            "expires_at",
             "is_deleted",
             "updated_at",
         ],
@@ -835,6 +940,7 @@ def delete_source_trust_override(conn, source_ip, updated_by=None):
             source_ip,
             "unknown",
             updated_by,
+            None,
             1,
             _utc_now(),
         ]],
@@ -842,6 +948,7 @@ def delete_source_trust_override(conn, source_ip, updated_by=None):
             "source_ip",
             "trust",
             "updated_by",
+            "expires_at",
             "is_deleted",
             "updated_at",
         ],
@@ -863,12 +970,14 @@ def get_alerting_domain_overrides(conn):
                 argMax(quiet_start_hour, updated_at) AS quiet_start_hour,
                 argMax(quiet_end_hour, updated_at) AS quiet_end_hour,
                 argMax(updated_by, updated_at) AS updated_by,
+                argMax(expires_at, updated_at) AS expires_at,
                 argMax(is_deleted, updated_at) AS is_deleted,
                 max(updated_at) AS latest_updated_at
             FROM alerting_domain_overrides
             GROUP BY domain
         )
         WHERE is_deleted = 0
+          AND (expires_at IS NULL OR expires_at > now())
         ORDER BY domain
         """
     )
@@ -883,6 +992,7 @@ def get_alerting_domain_overrides(conn):
             "quiet_end_hour": _to_int(row.get("quiet_end_hour"), default=6),
             "updated_by": row.get("updated_by"),
             "updated_at": row.get("latest_updated_at"),
+            "expires_at": row.get("expires_at"),
         }
         for row in rows
         if row.get("domain")
@@ -907,6 +1017,8 @@ def upsert_alerting_domain_override(conn, domain, data):
         except (TypeError, ValueError):
             min_incident_probability = None
 
+    expires_at = _parse_datetime(data.get("expires_at"))
+
     conn.client.insert(
         "alerting_domain_overrides",
         [[
@@ -918,6 +1030,7 @@ def upsert_alerting_domain_override(conn, domain, data):
             _to_int(data.get("quiet_start_hour"), default=22),
             _to_int(data.get("quiet_end_hour"), default=6),
             data.get("updated_by"),
+            expires_at,
             0,
             _utc_now(),
         ]],
@@ -930,6 +1043,7 @@ def upsert_alerting_domain_override(conn, domain, data):
             "quiet_start_hour",
             "quiet_end_hour",
             "updated_by",
+            "expires_at",
             "is_deleted",
             "updated_at",
         ],
@@ -951,6 +1065,7 @@ def delete_alerting_domain_override(conn, domain, updated_by=None):
             None,
             None,
             updated_by,
+            None,
             1,
             _utc_now(),
         ]],
@@ -963,18 +1078,23 @@ def delete_alerting_domain_override(conn, domain, updated_by=None):
             "quiet_start_hour",
             "quiet_end_hour",
             "updated_by",
+            "expires_at",
             "is_deleted",
             "updated_at",
         ],
     )
 
 
-def get_alert_delivery_events(conn, limit=250, outcome=None):
+def get_alert_delivery_events(conn, limit=250, outcome=None, domain=None, event_type=None):
     safe_limit = max(1, min(int(limit), 500))
 
     filters = []
     if outcome:
         filters.append(f"outcome = {_quote(outcome)}")
+    if domain:
+        filters.append(f"domain = {_quote(domain)}")
+    if event_type:
+        filters.append(f"JSONExtractString(metadata_json, 'event_type') = {_quote(event_type)}")
 
     where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
 
@@ -1554,20 +1674,39 @@ def update_ingest_run(conn, run_id, data):
 
 
 def create_ingest_event(conn, data):
-    event_id = _next_id(conn, "ingest_events")
-    conn.client.insert(
-        "ingest_events",
-        [[
+    event_ids = create_ingest_events_batch(conn, [data])
+    return event_ids[0]
+
+
+def create_ingest_events_batch(conn, entries):
+    if not isinstance(entries, list) or len(entries) == 0:
+        return []
+
+    event_ids = _next_id_batch(conn, "ingest_events", len(entries))
+    rows = []
+
+    for event_id, entry in zip(event_ids, entries):
+        data = entry if isinstance(entry, dict) else {}
+        message = data.get("message")
+        if message is None:
+            message = ""
+
+        rows.append([
             event_id,
-            _to_int(data["run_id"], default=0),
+            _to_int(data.get("run_id"), default=0),
             data.get("level", "info"),
             data.get("stage", "worker"),
-            data["message"],
+            str(message),
             _utc_now(),
-        ]],
+        ])
+
+    conn.client.insert(
+        "ingest_events",
+        rows,
         column_names=["id", "run_id", "level", "stage", "message", "created_at"],
     )
-    return event_id
+
+    return event_ids
 
 
 def get_ingest_events(conn, run_id=None, since_id=None, limit=250):

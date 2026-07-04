@@ -4,16 +4,18 @@ import imaplib
 import io
 import os
 import threading
+import time
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from app.database import (
     create_ingest_event,
+    create_ingest_events_batch,
     get_db,
     init_db,
-    insert_record,
-    insert_report,
-    report_exists,
+    insert_records_batch,
+    insert_reports_batch,
+    report_ids_exist,
     update_ingest_run,
 )
 from app.parser import parse_dmarc_xml
@@ -22,6 +24,8 @@ from app.parser import parse_dmarc_xml
 _INGEST_LOCK = threading.Lock()
 _INGEST_THREAD = None
 _INGEST_CANCEL_EVENT = None
+_INGEST_EVENT_BATCH_SIZE = 50
+_INGEST_EVENT_FLUSH_INTERVAL_SECONDS = 0.5
 
 
 def is_ingest_running():
@@ -327,11 +331,48 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
 
     conn = init_db(db_path, db_backend=db_backend)
     mail = None
+    pending_events = []
+    last_event_flush_at = time.monotonic()
+
+    def flush_pending_events(force=False):
+        nonlocal pending_events, last_event_flush_at
+
+        if run_id is None or not pending_events:
+            return
+
+        now = time.monotonic()
+        if not force:
+            if len(pending_events) < _INGEST_EVENT_BATCH_SIZE:
+                if now - last_event_flush_at < _INGEST_EVENT_FLUSH_INTERVAL_SECONDS:
+                    return
+
+        batch = pending_events
+        pending_events = []
+
+        try:
+            create_ingest_events_batch(conn, batch)
+        except Exception:
+            for event in batch:
+                _record_ingest_event(
+                    conn,
+                    event.get("run_id"),
+                    event.get("message", ""),
+                    level=event.get("level", "info"),
+                    stage=event.get("stage", "worker"),
+                )
+        finally:
+            last_event_flush_at = now
 
     def log_event(message, level="info", stage="worker"):
         if run_id is None:
             return
-        _record_ingest_event(conn, run_id, message, level=level, stage=stage)
+        pending_events.append({
+            "run_id": run_id,
+            "level": level,
+            "stage": stage,
+            "message": message,
+        })
+        flush_pending_events(force=False)
 
     try:
         log_event(f"Connecting to IMAP server {host}:{port}.", stage="imap")
@@ -418,7 +459,23 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                     stats["cancelled"] = True
                     continue
 
-                for report_entry in parse_result.get("parsed_reports", []):
+                parsed_reports = parse_result.get("parsed_reports", [])
+                incoming_report_ids = []
+                for report_entry in parsed_reports:
+                    report_data = report_entry.get("parsed") if isinstance(report_entry, dict) else None
+                    if not isinstance(report_data, dict):
+                        continue
+                    metadata = report_data.get("report_metadata") if isinstance(report_data.get("report_metadata"), dict) else {}
+                    report_id = str(metadata.get("report_id") or "").strip()
+                    if report_id:
+                        incoming_report_ids.append(report_id)
+
+                existing_report_ids = report_ids_exist(conn, incoming_report_ids)
+                seen_report_ids = set()
+                reports_to_insert = []
+                records_to_insert = []
+
+                for report_entry in parsed_reports:
                     if cancel_event is not None and cancel_event.is_set():
                         stats["cancelled"] = True
                         log_event(
@@ -431,9 +488,28 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                     report_data = report_entry["parsed"]
                     meta = report_data["report_metadata"]
                     policy = report_data["policy_published"]
-                    report_id = meta["report_id"]
+                    report_id = str(meta.get("report_id") or "").strip()
 
-                    if report_exists(conn, report_id):
+                    if not report_id:
+                        stats["errors"] += 1
+                        log_event(
+                            f"Skipped report with missing report_id in message UID {message_uid}.",
+                            level="warning",
+                            stage="dedupe",
+                        )
+                        continue
+
+                    if report_id in seen_report_ids:
+                        stats["skipped"] += 1
+                        log_event(
+                            f"Skipped duplicate report '{report_id}' from the same message.",
+                            stage="dedupe",
+                        )
+                        continue
+
+                    seen_report_ids.add(report_id)
+
+                    if report_id in existing_report_ids:
                         stats["skipped"] += 1
                         log_event(
                             f"Skipped duplicate report '{report_id}'.",
@@ -441,46 +517,70 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                         )
                         continue
 
-                    report_row_id = insert_report(conn, {
-                        "policy_domain": policy["domain"],
-                        "org_name": meta["org_name"],
-                        "email": meta["email"],
+                    reports_to_insert.append({
                         "report_id": report_id,
-                        "date_begin": meta["date_begin"],
-                        "date_end": meta["date_end"],
-                        "policy_adkim": policy["adkim"],
-                        "policy_aspf": policy["aspf"],
-                        "policy_p": policy["p"],
-                        "policy_sp": policy["sp"],
-                        "policy_pct": policy["pct"],
-                        "raw_xml": report_entry["raw_xml"],
+                        "policy_domain": policy["domain"],
+                        "record_count": len(report_data["records"]),
+                        "records": report_data["records"],
+                        "insert_data": {
+                            "policy_domain": policy["domain"],
+                            "org_name": meta["org_name"],
+                            "email": meta["email"],
+                            "report_id": report_id,
+                            "date_begin": meta["date_begin"],
+                            "date_end": meta["date_end"],
+                            "policy_adkim": policy["adkim"],
+                            "policy_aspf": policy["aspf"],
+                            "policy_p": policy["p"],
+                            "policy_sp": policy["sp"],
+                            "policy_pct": policy["pct"],
+                            "raw_xml": report_entry["raw_xml"],
+                        },
                     })
 
-                    for record in report_data["records"]:
-                        insert_record(conn, {
-                            "report_id": report_row_id,
-                            "source_ip": record["source_ip"],
-                            "count": record["count"],
-                            "disposition": record["disposition"],
-                            "dkim_result": record["dkim_result"],
-                            "dkim_alignment": record["dkim_alignment"],
-                            "spf_result": record["spf_result"],
-                            "spf_alignment": record["spf_alignment"],
-                            "dkim_domain": record["dkim_domain"],
-                            "dkim_selector": record["dkim_selector"],
-                            "spf_domain": record["spf_domain"],
-                            "header_from": record["header_from"],
-                            "envelope_from": record["envelope_from"],
-                            "envelope_to": record["envelope_to"],
-                            "override_reason_type": record["override_reason_type"],
-                            "override_reason_comment": record["override_reason_comment"],
-                        })
+                if stats["cancelled"]:
+                    continue
 
-                    stats["imported"] += 1
-                    log_event(
-                        f"Imported report '{report_id}' for {policy['domain']} ({len(report_data['records'])} record(s)).",
-                        stage="import",
+                if reports_to_insert:
+                    report_row_ids = insert_reports_batch(
+                        conn,
+                        [item["insert_data"] for item in reports_to_insert],
                     )
+
+                    for item, report_row_id in zip(reports_to_insert, report_row_ids):
+                        for record in item["records"]:
+                            records_to_insert.append({
+                                "report_id": report_row_id,
+                                "source_ip": record["source_ip"],
+                                "count": record["count"],
+                                "disposition": record["disposition"],
+                                "dkim_result": record["dkim_result"],
+                                "dkim_alignment": record["dkim_alignment"],
+                                "spf_result": record["spf_result"],
+                                "spf_alignment": record["spf_alignment"],
+                                "dkim_domain": record["dkim_domain"],
+                                "dkim_selector": record["dkim_selector"],
+                                "spf_domain": record["spf_domain"],
+                                "header_from": record["header_from"],
+                                "envelope_from": record["envelope_from"],
+                                "envelope_to": record["envelope_to"],
+                                "override_reason_type": record["override_reason_type"],
+                                "override_reason_comment": record["override_reason_comment"],
+                            })
+
+                    if records_to_insert:
+                        insert_records_batch(conn, records_to_insert)
+
+                    stats["imported"] += len(reports_to_insert)
+
+                    for item in reports_to_insert:
+                        log_event(
+                            (
+                                f"Imported report '{item['report_id']}' for {item['policy_domain']} "
+                                f"({item['record_count']} record(s))."
+                            ),
+                            stage="import",
+                        )
 
                 if stats["cancelled"]:
                     continue
@@ -570,6 +670,8 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
         stats["errors"] += 1
         log_event(f"Unable to complete IMAP sync: {exc}", level="error", stage="imap")
     finally:
+        flush_pending_events(force=True)
+
         if mail is not None:
             if delete_processed_messages and stats["deleted"] > 0:
                 try:
@@ -613,6 +715,8 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
                 level=summary_level,
                 stage="summary",
             )
+
+        flush_pending_events(force=True)
 
         conn.close()
 

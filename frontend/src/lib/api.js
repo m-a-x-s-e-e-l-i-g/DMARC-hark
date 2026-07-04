@@ -127,13 +127,14 @@ export const deleteDomainChecklist = ({ domain, updatedBy } = {}) =>
 export const getSourceTrustOverrides = () =>
   request('/source-trust')
 
-export const saveSourceTrustOverride = ({ sourceIp, trust, updatedBy } = {}) =>
+export const saveSourceTrustOverride = ({ sourceIp, trust, expiresAt, updatedBy } = {}) =>
   request('/source-trust', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       source_ip: sourceIp,
       trust,
+      expires_at: expiresAt,
       updated_by: updatedBy,
     })
   })
@@ -159,6 +160,7 @@ export const saveAlertingDomainOverride = ({
   quietHoursEnabled,
   quietStartHour,
   quietEndHour,
+  expiresAt,
   updatedBy,
 } = {}) =>
   request('/alerting/overrides', {
@@ -172,6 +174,7 @@ export const saveAlertingDomainOverride = ({
       quiet_hours_enabled: quietHoursEnabled,
       quiet_start_hour: quietStartHour,
       quiet_end_hour: quietEndHour,
+      expires_at: expiresAt,
       updated_by: updatedBy,
     })
   })
@@ -186,7 +189,7 @@ export const deleteAlertingDomainOverride = ({ domain, updatedBy } = {}) =>
     })
   })
 
-export const getAlertHistory = ({ limit, outcome } = {}) => {
+export const getAlertHistory = ({ limit, outcome, domain, eventType } = {}) => {
   const params = new URLSearchParams()
 
   if (Number.isInteger(limit)) {
@@ -195,6 +198,14 @@ export const getAlertHistory = ({ limit, outcome } = {}) => {
 
   if (outcome) {
     params.set('outcome', String(outcome))
+  }
+
+  if (domain) {
+    params.set('domain', String(domain))
+  }
+
+  if (eventType) {
+    params.set('event_type', String(eventType))
   }
 
   const query = params.toString()

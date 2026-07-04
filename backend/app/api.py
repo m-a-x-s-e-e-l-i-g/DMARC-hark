@@ -307,6 +307,31 @@ def _normalize_source_trust(value):
     return trust if trust in allowed else "unknown"
 
 
+def _normalize_optional_datetime(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    normalized = text.replace(" ", "T")
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+
+    return parsed.isoformat()
+
+
 def _normalize_alerting_override_payload(payload):
     payload = payload if isinstance(payload, dict) else {}
 
@@ -343,6 +368,13 @@ def _normalize_alerting_override_payload(payload):
     except (TypeError, ValueError):
         quiet_end_hour = 6
 
+    expires_at_raw = payload.get("expires_at")
+    if isinstance(expires_at_raw, str):
+        expires_at_raw = expires_at_raw.strip()
+    expires_at = _normalize_optional_datetime(expires_at_raw)
+    if expires_at_raw not in {None, ""} and expires_at is None:
+        raise ValueError("expires_at must be an ISO-8601 datetime")
+
     return {
         "mode": mode,
         "min_anomaly_score": min_anomaly_score,
@@ -350,6 +382,7 @@ def _normalize_alerting_override_payload(payload):
         "quiet_hours_enabled": _coerce_bool(payload.get("quiet_hours_enabled"), False),
         "quiet_start_hour": _clamp(quiet_start_hour, 0, 23),
         "quiet_end_hour": _clamp(quiet_end_hour, 0, 23),
+        "expires_at": expires_at,
     }
 
 
@@ -1537,6 +1570,13 @@ def source_trust_save():
         return jsonify({"error": "source_ip is required"}), 400
 
     trust = _normalize_source_trust(payload.get("trust"))
+    expires_at_raw = payload.get("expires_at")
+    if isinstance(expires_at_raw, str):
+        expires_at_raw = expires_at_raw.strip()
+    expires_at = _normalize_optional_datetime(expires_at_raw)
+    if expires_at_raw not in {None, ""} and expires_at is None:
+        return jsonify({"error": "expires_at must be an ISO-8601 datetime"}), 400
+
     updated_by = _normalize_operator(payload.get("updated_by")) or _request_operator()
 
     conn = _db()
@@ -1545,7 +1585,13 @@ def source_trust_save():
             delete_source_trust_override(conn, source_ip, updated_by=updated_by)
             return jsonify({"saved": True, "source_ip": source_ip, "entry": None})
 
-        upsert_source_trust_override(conn, source_ip, trust, updated_by=updated_by)
+        upsert_source_trust_override(
+            conn,
+            source_ip,
+            trust,
+            updated_by=updated_by,
+            expires_at=expires_at,
+        )
         entry = get_source_trust_overrides(conn).get(source_ip)
         return jsonify({"saved": True, "source_ip": source_ip, "entry": entry})
     finally:
@@ -1585,7 +1631,11 @@ def alerting_overrides_save():
     if not domain:
         return jsonify({"error": "domain is required"}), 400
 
-    normalized = _normalize_alerting_override_payload(payload)
+    try:
+        normalized = _normalize_alerting_override_payload(payload)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     normalized["updated_by"] = _normalize_operator(payload.get("updated_by")) or _request_operator()
 
     conn = _db()
@@ -1620,10 +1670,26 @@ def alerting_history_get():
     if outcome not in {"sent", "failed", "suppressed"}:
         outcome = None
 
+    domain = str(request.args.get("domain", default="") or "").strip()
+    if not domain:
+        domain = None
+
+    event_type = str(request.args.get("event_type", default="") or "").strip().lower()
+    if not event_type:
+        event_type = None
+
     limit = request.args.get("limit", default=250, type=int)
     conn = _db()
     try:
-        return jsonify({"events": get_alert_delivery_events(conn, limit=limit, outcome=outcome)})
+        return jsonify({
+            "events": get_alert_delivery_events(
+                conn,
+                limit=limit,
+                outcome=outcome,
+                domain=domain,
+                event_type=event_type,
+            )
+        })
     finally:
         conn.close()
 

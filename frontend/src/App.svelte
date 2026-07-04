@@ -41,7 +41,7 @@
   const HANDOFF_CUE_QUERY_KEY = 'cue'
   const HANDOFF_ORIGIN_QUERY_KEY = 'origin'
   const HANDOFF_FOCUS_VALUES = new Set(['summary', 'policy', 'sources', 'failures', 'trend', 'drilldown'])
-  const HANDOFF_ORIGIN_VALUES = new Set(['overview', 'queue', 'domain', 'alerting', 'external'])
+  const HANDOFF_ORIGIN_VALUES = new Set(['overview', 'queue', 'domain', 'remediation', 'alerting', 'external'])
 
   function createDataStatus() {
     return {
@@ -73,6 +73,13 @@
       description: 'Use the dedicated domain filter here to inspect alignment, failures, source patterns, and trends.'
     },
     {
+      id: 'remediation',
+      label: 'Remediation',
+      short: 'Policy rollout and exceptions',
+      heading: 'Move findings into safe policy changes',
+      description: 'Plan DMARC rollout steps and maintain source and domain overrides in one operational workspace.'
+    },
+    {
       id: 'ingest',
       label: 'Ingestion operations',
       short: 'Sync controls and run history',
@@ -89,7 +96,7 @@
   ]
   const DEFAULT_WORKSPACE = 'overview'
   const WORKSPACE_IDS = new Set(WORKSPACES.map((workspace) => workspace.id))
-  const DATE_RANGE_WORKSPACE_IDS = new Set(['overview', 'queue', 'domain'])
+  const DATE_RANGE_WORKSPACE_IDS = new Set(['overview', 'queue', 'domain', 'remediation'])
 
   let domains = $state([])
   let selectedDomain = $state('')
@@ -149,9 +156,11 @@
   let popstateListener = null
   let urlSyncReady = false
   let DomainInvestigationWorkspace = $state(null)
+  let RemediationWorkspace = $state(null)
   let IngestionOperationsWorkspace = $state(null)
   let AlertingWorkspace = $state(null)
   let domainWorkspaceLoadPromise = null
+  let remediationWorkspaceLoadPromise = null
   let ingestionWorkspaceLoadPromise = null
   let alertingWorkspaceLoadPromise = null
   let workspacePreloadTimer = null
@@ -287,6 +296,25 @@
     return alertingWorkspaceLoadPromise
   }
 
+  async function ensureRemediationWorkspaceLoaded() {
+    if (RemediationWorkspace) {
+      return RemediationWorkspace
+    }
+
+    if (!remediationWorkspaceLoadPromise) {
+      remediationWorkspaceLoadPromise = import('./lib/workspaces/RemediationWorkspace.svelte')
+        .then((module) => {
+          RemediationWorkspace = module.default
+          return RemediationWorkspace
+        })
+        .finally(() => {
+          remediationWorkspaceLoadPromise = null
+        })
+    }
+
+    return remediationWorkspaceLoadPromise
+  }
+
   function scheduleWorkspacePreload() {
     if (typeof window === 'undefined') {
       return
@@ -296,6 +324,7 @@
       workspacePreloadTimer = null
       workspacePreloadIdleCallback = null
       void ensureDomainWorkspaceLoaded()
+      void ensureRemediationWorkspaceLoaded()
       void ensureIngestionWorkspaceLoaded()
       void ensureAlertingWorkspaceLoaded()
     }
@@ -502,6 +531,8 @@
 
       if (activeWorkspace === 'domain') {
         void ensureDomainWorkspaceLoaded()
+      } else if (activeWorkspace === 'remediation') {
+        void ensureRemediationWorkspaceLoaded()
       } else if (activeWorkspace === 'ingest') {
         void ensureIngestionWorkspaceLoaded()
       } else if (activeWorkspace === 'alerting') {
@@ -1283,6 +1314,11 @@
       return
     }
 
+    if (activeWorkspace === 'remediation') {
+      void ensureRemediationWorkspaceLoaded()
+      return
+    }
+
     if (activeWorkspace === 'ingest') {
       void ensureIngestionWorkspaceLoaded()
       if (!ingestStorage && !ingestStorageLoading) {
@@ -1510,6 +1546,13 @@
                 <path d="M6 9a6 6 0 0 1 12 0v5l2 2H4l2-2Z"></path>
                 <path d="M9.5 19a2.5 2.5 0 0 0 5 0"></path>
               </svg>
+            {:else if workspace.id === 'remediation'}
+              <svg viewBox="0 0 24 24" role="presentation">
+                <rect x="4" y="4" width="16" height="16" rx="2.5"></rect>
+                <path d="M8 9h8"></path>
+                <path d="M8 13h5"></path>
+                <path d="m15.2 16 1.6 1.7 3-3.2"></path>
+              </svg>
             {:else}
               <svg viewBox="0 0 24 24" role="presentation">
                 <path d="M4 7h10"></path>
@@ -1526,6 +1569,13 @@
         </button>
       {/each}
     </nav>
+
+    <div class="sidebar-footer" aria-label="Keyboard shortcuts">
+      <p class="sidebar-footer-title">Console shortcut</p>
+      <p class="sidebar-footer-copy">
+        Press <kbd>~</kbd> to open Mailbox Sync Console.
+      </p>
+    </div>
   </aside>
 
   <div class="main-column">
@@ -1706,6 +1756,20 @@
         {/if}
       {/if}
 
+      {#if activeWorkspace === 'remediation'}
+        {#if RemediationWorkspace}
+          <RemediationWorkspace
+            {domains}
+            {selectedDomain}
+            dateRange={resolvedDateRange}
+            onSelectDomain={(domain) => setSelectedDomain(domain, { handoff: null })}
+            onOpenDomain={(domain, handoff) => openDomainWorkspace(domain, handoff)}
+          />
+        {:else}
+          <div class="workspace-loading">Loading remediation workspace...</div>
+        {/if}
+      {/if}
+
       {#if activeWorkspace === 'ingest'}
         {#if IngestionOperationsWorkspace}
           <IngestionOperationsWorkspace
@@ -1805,6 +1869,7 @@
     background: linear-gradient(180deg, #ffffff 0%, #f9fcff 100%);
     box-shadow: var(--shadow);
     display: grid;
+    grid-template-rows: auto 1fr auto;
     align-content: start;
     gap: 0.85rem;
     overflow-y: auto;
@@ -1852,6 +1917,40 @@
   .sidebar-nav {
     display: grid;
     gap: 0.55rem;
+    align-content: start;
+  }
+
+  .sidebar-footer {
+    margin-top: auto;
+    border-top: 1px solid #e2e8f0;
+    padding-top: 0.65rem;
+    display: grid;
+    gap: 0.25rem;
+  }
+
+  .sidebar-footer-title {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748b;
+  }
+
+  .sidebar-footer-copy {
+    font-size: 0.76rem;
+    line-height: 1.35;
+    color: #334155;
+  }
+
+  .sidebar-footer kbd {
+    font-family: 'Sora', 'Avenir Next', 'Segoe UI', sans-serif;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.05rem 0.35rem;
+    border-radius: 6px;
+    border: 1px solid #bae6fd;
+    background: #e0f2fe;
+    color: #075985;
   }
 
   .workspace-link {
