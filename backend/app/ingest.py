@@ -9,9 +9,11 @@ import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from app.database import (
+    create_ingest_run,
     create_ingest_event,
     create_ingest_events_batch,
     get_db,
+    get_running_ingest_run,
     init_db,
     insert_records_batch,
     insert_reports_batch,
@@ -26,6 +28,116 @@ _INGEST_THREAD = None
 _INGEST_CANCEL_EVENT = None
 _INGEST_EVENT_BATCH_SIZE = 50
 _INGEST_EVENT_FLUSH_INTERVAL_SECONDS = 0.5
+
+
+def _ingest_poll_interval_seconds():
+    raw = os.environ.get("IMAP_SYNC_POLL_SECONDS", "30")
+    try:
+        interval = int(raw)
+    except (TypeError, ValueError):
+        return 30
+    return max(5, min(interval, 3600))
+
+
+def _to_non_negative_int(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _mark_stale_running_run(conn, running_run):
+    if not running_run:
+        return
+
+    update_ingest_run(conn, running_run["id"], {
+        "status": "cancelled",
+        "fetched": running_run.get("fetched", 0),
+        "imported": running_run.get("imported", 0),
+        "skipped": running_run.get("skipped", 0),
+        "errors": running_run.get("errors", 0),
+        "error_message": "Mailbox sync worker was not running; stale run marked as cancelled",
+    })
+    create_ingest_event(conn, {
+        "run_id": running_run["id"],
+        "level": "warning",
+        "stage": "scheduler",
+        "message": "Detected stale running ingest state with no active worker. Run marked as cancelled.",
+    })
+
+
+def ensure_ingest_worker_running(config, db_path, db_backend="clickhouse"):
+    conn = get_db(db_path, db_backend=db_backend)
+
+    try:
+        live_worker = is_ingest_running()
+        running_run = get_running_ingest_run(conn)
+
+        if running_run and not live_worker:
+            _mark_stale_running_run(conn, running_run)
+            running_run = None
+
+        if live_worker:
+            if running_run:
+                return {
+                    "started": False,
+                    "run": running_run,
+                    "message": "Mailbox sync is already running.",
+                }
+
+            return {
+                "started": False,
+                "run": None,
+                "message": "Mailbox sync worker is already active.",
+            }
+
+        run_id = create_ingest_run(conn, {
+            "status": "running",
+            "imap_folder": config.get("IMAP_FOLDER", "INBOX"),
+        })
+        create_ingest_event(conn, {
+            "run_id": run_id,
+            "level": "info",
+            "stage": "scheduler",
+            "message": f"Queued mailbox sync run #{run_id} for folder '{config.get('IMAP_FOLDER', 'INBOX')}'.",
+        })
+
+        if not start_ingest_job(config, db_path, run_id, db_backend=db_backend):
+            create_ingest_event(conn, {
+                "run_id": run_id,
+                "level": "error",
+                "stage": "scheduler",
+                "message": "Unable to start background mailbox sync worker.",
+            })
+            update_ingest_run(conn, run_id, {
+                "status": "failed",
+                "fetched": 0,
+                "imported": 0,
+                "skipped": 0,
+                "errors": 1,
+                "error_message": "Unable to start background mailbox sync",
+            })
+            return {
+                "started": False,
+                "run": None,
+                "error": "Unable to start background mailbox sync",
+            }
+
+        create_ingest_event(conn, {
+            "run_id": run_id,
+            "level": "info",
+            "stage": "scheduler",
+            "message": "Background mailbox sync worker launched.",
+        })
+
+        return {
+            "started": True,
+            "run": get_running_ingest_run(conn),
+            "message": "Mailbox sync is running.",
+        }
+    finally:
+        conn.close()
 
 
 def is_ingest_running():
@@ -152,48 +264,97 @@ def _record_ingest_event(conn, run_id, message, level="info", stage="worker"):
 
 def _run_ingest_job(config, db_path, run_id, cancel_event, db_backend):
     conn = get_db(db_path, db_backend=db_backend)
+    poll_interval_seconds = _ingest_poll_interval_seconds()
+    totals = {
+        "fetched": 0,
+        "imported": 0,
+        "skipped": 0,
+        "errors": 0,
+    }
+    cycle_count = 0
+
     try:
-        _record_ingest_event(conn, run_id, "Mailbox sync worker started.", stage="scheduler")
-        try:
-            stats = ingest_emails(
-                config,
-                db_path,
-                run_id=run_id,
-                cancel_event=cancel_event,
-                db_backend=db_backend,
-            )
-            if stats.get("cancelled"):
-                run_status = "cancelled"
-                error_message = "Mailbox sync stopped by user"
-            else:
-                run_status = "completed_with_errors" if stats.get("errors") else "completed"
-                error_message = None
+        _record_ingest_event(
+            conn,
+            run_id,
+            f"Mailbox sync worker started. Polling mailbox every {poll_interval_seconds} second(s).",
+            stage="scheduler",
+        )
+
+        while not cancel_event.is_set():
+            cycle_count += 1
+            _record_ingest_event(conn, run_id, f"Starting mailbox sync pass #{cycle_count}.", stage="scheduler")
+
+            try:
+                stats = ingest_emails(
+                    config,
+                    db_path,
+                    run_id=run_id,
+                    cancel_event=cancel_event,
+                    db_backend=db_backend,
+                )
+            except Exception as exc:
+                stats = {
+                    "fetched": 0,
+                    "imported": 0,
+                    "skipped": 0,
+                    "errors": 1,
+                    "cancelled": False,
+                }
+                _record_ingest_event(
+                    conn,
+                    run_id,
+                    f"Mailbox sync pass #{cycle_count} crashed: {exc}",
+                    level="error",
+                    stage="summary",
+                )
+
+            totals["fetched"] += _to_non_negative_int(stats.get("fetched", 0))
+            totals["imported"] += _to_non_negative_int(stats.get("imported", 0))
+            totals["skipped"] += _to_non_negative_int(stats.get("skipped", 0))
+            totals["errors"] += _to_non_negative_int(stats.get("errors", 0))
+
+            if stats.get("cancelled") or cancel_event.is_set():
+                break
 
             update_ingest_run(conn, run_id, {
-                "status": run_status,
-                "fetched": stats.get("fetched", 0),
-                "imported": stats.get("imported", 0),
-                "skipped": stats.get("skipped", 0),
-                "errors": stats.get("errors", 0),
-                "error_message": error_message,
+                "status": "running",
+                "fetched": totals["fetched"],
+                "imported": totals["imported"],
+                "skipped": totals["skipped"],
+                "errors": totals["errors"],
+                "error_message": None,
             })
-            _record_ingest_event(
-                conn,
-                run_id,
-                f"Mailbox sync status updated to '{run_status}'.",
-                level="warning" if run_status in {"cancelled", "completed_with_errors"} else "info",
-                stage="scheduler",
-            )
-        except Exception as exc:
-            update_ingest_run(conn, run_id, {
-                "status": "failed",
-                "fetched": 0,
-                "imported": 0,
-                "skipped": 0,
-                "errors": 1,
-                "error_message": str(exc),
-            })
-            _record_ingest_event(conn, run_id, f"Mailbox sync crashed: {exc}", level="error", stage="summary")
+
+            if cancel_event.wait(poll_interval_seconds):
+                break
+
+        update_ingest_run(conn, run_id, {
+            "status": "cancelled",
+            "fetched": totals["fetched"],
+            "imported": totals["imported"],
+            "skipped": totals["skipped"],
+            "errors": totals["errors"],
+            "error_message": "Mailbox sync stopped by user",
+        })
+        _record_ingest_event(
+            conn,
+            run_id,
+            "Mailbox sync status updated to 'cancelled'.",
+            level="warning",
+            stage="scheduler",
+        )
+    except Exception as exc:
+        totals["errors"] += 1
+        update_ingest_run(conn, run_id, {
+            "status": "failed",
+            "fetched": totals["fetched"],
+            "imported": totals["imported"],
+            "skipped": totals["skipped"],
+            "errors": totals["errors"],
+            "error_message": str(exc),
+        })
+        _record_ingest_event(conn, run_id, f"Mailbox sync crashed: {exc}", level="error", stage="summary")
     finally:
         conn.close()
         _finish_ingest_job()
@@ -708,7 +869,7 @@ def ingest_emails(config, db_path, run_id=None, cancel_event=None, db_backend="c
             summary_level = "warning" if stats["errors"] else "info"
             log_event(
                 (
-                    "Mailbox sync finished. "
+                    "Mailbox sync pass finished. "
                     f"fetched={stats['fetched']}, imported={stats['imported']}, "
                     f"skipped={stats['skipped']}, deleted={stats['deleted']}, errors={stats['errors']}"
                 ),

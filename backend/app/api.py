@@ -16,7 +16,6 @@ from app.database import (
     append_alert_delivery_events,
     clear_alert_delivery_events,
     create_ingest_event,
-    create_ingest_run,
     delete_alerting_domain_override,
     delete_domain_investigation_checklist,
     delete_queue_workflow_entry,
@@ -53,7 +52,7 @@ from app.database import (
     upsert_source_trust_override,
     update_ingest_run,
 )
-from app.ingest import is_ingest_running, request_ingest_stop, start_ingest_job
+from app.ingest import ensure_ingest_worker_running, is_ingest_running, request_ingest_stop
 
 api = Blueprint("api", __name__)
 
@@ -1760,59 +1759,16 @@ def ingest():
         "IMAP_FOLDER": os.environ.get("IMAP_FOLDER", "INBOX"),
     }
     db_path = current_app.config["DB_PATH"]
-    conn = _db()
+    result = ensure_ingest_worker_running(config, db_path, db_backend="clickhouse")
 
-    try:
-        live_worker = is_ingest_running()
-        running_run = _reconcile_stale_running_run(conn, live_worker=live_worker)
+    if result.get("error"):
+        return jsonify({"error": result["error"]}), 500
 
-        if running_run or live_worker:
-            return jsonify({"error": "An ingest run is already in progress"}), 409
-
-        run_id = create_ingest_run(conn, {
-            "status": "running",
-            "imap_folder": config["IMAP_FOLDER"],
-        })
-
-        create_ingest_event(conn, {
-            "run_id": run_id,
-            "level": "info",
-            "stage": "scheduler",
-            "message": f"Queued mailbox sync run #{run_id} for folder '{config['IMAP_FOLDER']}'.",
-        })
-
-        if not start_ingest_job(config, db_path, run_id, db_backend="clickhouse"):
-            create_ingest_event(conn, {
-                "run_id": run_id,
-                "level": "error",
-                "stage": "scheduler",
-                "message": "Unable to start background mailbox sync worker.",
-            })
-            update_ingest_run(conn, run_id, {
-                "status": "failed",
-                "fetched": 0,
-                "imported": 0,
-                "skipped": 0,
-                "errors": 1,
-                "error_message": "Unable to start background mailbox sync",
-            })
-            return jsonify({"error": "Unable to start background mailbox sync"}), 500
-
-        create_ingest_event(conn, {
-            "run_id": run_id,
-            "level": "info",
-            "stage": "scheduler",
-            "message": "Background mailbox sync worker launched.",
-        })
-
-        latest_run = get_latest_ingest_run(conn)
-        return jsonify({
-            "run": latest_run,
-            "started": True,
-            "message": "Mailbox sync started",
-        }), 202
-    finally:
-        conn.close()
+    return jsonify({
+        "run": result.get("run"),
+        "started": bool(result.get("started")),
+        "message": result.get("message") or "Mailbox sync is running.",
+    }), 202 if result.get("started") else 200
 
 
 @api_route("/ingest/stop", methods=["POST"])

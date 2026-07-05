@@ -9,6 +9,7 @@ Ingests DMARC aggregate reports from an email inbox and turns them into clear, a
 ## Features
 
 - **IMAP ingestion** – connects to any IMAP mailbox, fetches unseen emails and extracts DMARC report attachments (`.xml`, `.xml.gz`, `.zip`)
+- **Always-on mailbox sync** – sync worker auto-starts with the backend and keeps polling for new mail
 - **DMARC parsing** – extracts published policy, source IP, count, disposition, SPF/DKIM auth results, alignment results, envelope identifiers, and override reasons from every record
 - **ClickHouse storage backend** – analytics and dashboard queries run on ClickHouse
 - **Ingest run tracking** – each mailbox sync is recorded with status, timestamps, and import stats
@@ -93,6 +94,8 @@ For Docker Compose, configure these values in `docker.env` at repo root:
 | `IMAP_USER` | Mailbox username / email | – |
 | `IMAP_PASS` | Mailbox password | – |
 | `IMAP_FOLDER` | Folder to watch | `INBOX` |
+| `AUTO_START_INGEST` | Start mailbox sync automatically when backend boots (`1`/`0`) | `1` |
+| `IMAP_SYNC_POLL_SECONDS` | Delay between mailbox polling passes while sync is running (min 5) | `30` |
 | `IMAP_DELETE_PROCESSED` | Delete processed mailbox messages (`SEEN` -> `\\Deleted` + expunge) after successful processing (`1`/`0`) | `1` |
 | `INGEST_PARSE_WORKERS` | Background parser worker count per ingest run (min 1, max 16) | `4` |
 | `CLICKHOUSE_HOST` | ClickHouse host | `localhost` |
@@ -121,7 +124,7 @@ If missing, regenerate from `docker.env.example`.
 | `GET` | `/domain/<domain>/sources` | Sending IPs with per-IP stats |
 | `GET` | `/domain/<domain>/failures` | Records with failures, sorted newest-first |
 | `GET` | `/domain/<domain>/trend` | Daily fail/total counts for charting |
-| `POST` | `/ingest` | Trigger IMAP fetch and import |
+| `POST` | `/ingest` | Ensure mailbox sync worker is running |
 | `GET` | `/ingest/status` | Current ingest state plus recent ingest history |
 | `GET` | `/ingest/logs` | Timeline of ingest events for the active or requested run |
 
