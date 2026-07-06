@@ -19,7 +19,13 @@ It is built for day-to-day monitoring and incident response: fast overview first
 - Practical: designed for operator workflows, not vanity metrics
 - Actionable: surfaces what is risky, why it matters, and where to investigate next
 
-## Quick start (minimal)
+## Screenshots
+
+![workspace](docs/screenshots/1.jpg)
+
+![workspace](docs/screenshots/2.jpg)
+
+## Quick start (2 minutes)
 
 1. Create your env file from the example.
 
@@ -96,24 +102,6 @@ Configure these in `docker.env` at the repository root.
 | `ENABLE_IP_GEOLOOKUP_LIVE` | Block on uncached geolookups (`1`) or queue async (`0`) | `0` |
 | `IP_GEOLOOKUP_WORKERS` | Worker count for queued geolookups | `2` |
 | `ALLOW_DB_RESET` | Allow destructive `/database/reset` endpoint (`1`/`0`) | `0` |
-
-## Dashboard capabilities
-
-- Fleet overview workspace for multi-domain risk ranking and triage
-- Domain investigation workspace for deep source and failure analysis
-- Ingestion operations workspace for run status, logs, and operational control
-- Alerting and remediation workspaces for follow-up workflows
-
-## Screenshots
-
-All workspace screenshots below were captured after page statistics finished loading.
-Domain names are blurred in captured views.
-
-![workspace](docs/screenshots/1.jpg)
-
-### Needs attention
-
-![workspace](docs/screenshots/2.jpg)
 
 ## Repository layout
 
