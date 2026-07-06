@@ -669,6 +669,19 @@
     return 'idle'
   }
 
+  function sectionStateLabel(section) {
+    const status = getSectionStatus(section)
+    if (status.error) {
+      return 'retry'
+    }
+
+    if (status.loading) {
+      return '...'
+    }
+
+    return 'ok'
+  }
+
   onMount(() => {
     void loadSourceTrustOverrides()
     void loadDomainChecklists()
@@ -763,7 +776,7 @@
           disabled={getSectionStatus('summary').loading}
           title={getSectionStatus('summary').error ?? 'Summary endpoint status'}
         >
-          Summary {getSectionStatus('summary').error ? 'retry' : getSectionStatus('summary').loading ? 'loading' : 'ok'}
+          Summary {sectionStateLabel('summary')}
         </button>
 
         <button
@@ -772,7 +785,7 @@
           disabled={getSectionStatus('sources').loading}
           title={getSectionStatus('sources').error ?? 'Sources endpoint status'}
         >
-          Sources {getSectionStatus('sources').error ? 'retry' : getSectionStatus('sources').loading ? 'loading' : 'ok'}
+          Sources {sectionStateLabel('sources')}
         </button>
 
         <button
@@ -781,7 +794,7 @@
           disabled={getSectionStatus('failures').loading}
           title={getSectionStatus('failures').error ?? 'Failures endpoint status'}
         >
-          Failures {getSectionStatus('failures').error ? 'retry' : getSectionStatus('failures').loading ? 'loading' : 'ok'}
+          Failures {sectionStateLabel('failures')}
         </button>
 
         <button
@@ -790,7 +803,7 @@
           disabled={getSectionStatus('trend').loading}
           title={getSectionStatus('trend').error ?? 'Trend endpoint status'}
         >
-          Trend {getSectionStatus('trend').error ? 'retry' : getSectionStatus('trend').loading ? 'loading' : 'ok'}
+          Trend {sectionStateLabel('trend')}
         </button>
       </div>
     </div>

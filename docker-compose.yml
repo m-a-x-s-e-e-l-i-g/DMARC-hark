@@ -12,7 +12,7 @@ services:
     volumes:
       - legacy-data:/data
     ports:
-      - "${BACKEND_PORT:-5000}:5000"
+      - "${BACKEND_PORT:-15000}:5000"
     restart: unless-stopped
 
   frontend:
@@ -21,7 +21,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "${FRONTEND_PORT:-8080}:80"
+      - "${FRONTEND_PORT:-18080}:80"
     restart: unless-stopped
 
   clickhouse:
@@ -34,8 +34,8 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
     ports:
-      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
-      - "${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+      - "${CLICKHOUSE_HTTP_PORT:-18123}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT:-19000}:9000"
     restart: unless-stopped
 
 volumes:
