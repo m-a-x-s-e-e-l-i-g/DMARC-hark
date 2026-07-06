@@ -104,6 +104,17 @@ Configure these in `docker.env` at the repository root.
 - Ingestion operations workspace for run status, logs, and operational control
 - Alerting and remediation workspaces for follow-up workflows
 
+## Screenshots
+
+All workspace screenshots below were captured after page statistics finished loading.
+Domain names are blurred in captured views.
+
+![workspace](docs/screenshots/1.jpg)
+
+### Needs attention
+
+![workspace](docs/screenshots/2.jpg)
+
 ## Repository layout
 
 ```text

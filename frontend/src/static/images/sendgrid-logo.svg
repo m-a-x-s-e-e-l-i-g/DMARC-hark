@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
+  <title id="title">SendGrid</title>
+  <desc id="desc">A simple geometric SendGrid-style mark.</desc>
+  <rect width="64" height="64" rx="12" fill="#0B3A57"/>
+  <g fill="#2FA3FF">
+    <rect x="14" y="14" width="10" height="10" rx="2"/>
+    <rect x="26" y="14" width="10" height="10" rx="2"/>
+    <rect x="38" y="14" width="10" height="10" rx="2"/>
+
+    <rect x="14" y="26" width="10" height="10" rx="2"/>
+    <rect x="38" y="26" width="10" height="10" rx="2"/>
+
+    <rect x="14" y="38" width="10" height="10" rx="2"/>
+    <rect x="26" y="38" width="10" height="10" rx="2"/>
+    <rect x="38" y="38" width="10" height="10" rx="2"/>
+    <rect x="50" y="38" width="10" height="10" rx="2"/>
+
+    <rect x="38" y="50" width="10" height="10" rx="2"/>
+    <rect x="50" y="50" width="10" height="10" rx="2"/>
+  </g>
+</svg>

@@ -210,7 +210,7 @@
         {/if}
       </div>
       <div class="legend">
-        <span><i class="dot known"></i> MailCampaigns</span>
+        <span><i class="dot known"></i> Known source</span>
         <span><i class="dot unknown"></i> External/Unknown</span>
       </div>
     </article>
@@ -227,7 +227,7 @@
                 <th>Country</th>
                 <th>Sources</th>
                 <th>Messages</th>
-                <th>MailCampaigns</th>
+                <th>Known source</th>
                 <th>External/Unknown</th>
               </tr>
             </thead>

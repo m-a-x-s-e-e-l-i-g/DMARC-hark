@@ -1,5 +1,6 @@
 <script>
   import mailCampaignsLogo from '../static/images/mailcampaigns-logo.svg'
+  import sendGridLogo from '../static/images/sendgrid-logo.svg'
 
   let {
     sources,
@@ -9,6 +10,100 @@
   } = $props()
   let sourceFilter = $state('all')
   let sortMode = $state('volume_desc')
+
+  const PROVIDER_SIGNATURES = [
+    {
+      id: 'sendgrid',
+      label: 'SendGrid',
+      logo: sendGridLogo,
+      patterns: [/\bsendgrid(?:\.net)?\b/i],
+    },
+    {
+      id: 'mailcampaigns',
+      label: 'MailCampaigns',
+      logo: mailCampaignsLogo,
+      patterns: [/\bmailcampaigns(?:\.nl)?\b/i],
+    },
+  ]
+
+  const PROVIDER_INDEX = Object.fromEntries(
+    PROVIDER_SIGNATURES.map((provider) => [provider.id, provider])
+  )
+
+  function detectProviderForRow(row) {
+    const haystack = [row?.envelope_from, row?.header_from]
+      .filter((value) => typeof value === 'string' && value.trim())
+      .join(' ')
+
+    if (!haystack) {
+      return null
+    }
+
+    for (const provider of PROVIDER_SIGNATURES) {
+      if (provider.patterns.some((pattern) => pattern.test(haystack))) {
+        return provider.id
+      }
+    }
+
+    return null
+  }
+
+  const providerBySourceIp = $derived.by(() => {
+    const scoreBySource = new Map()
+
+    for (const row of Array.isArray(sources) ? sources : []) {
+      const sourceIp = String(row?.source_ip ?? '').trim()
+      if (!sourceIp) {
+        continue
+      }
+
+      const providerId = detectProviderForRow(row)
+      if (!providerId) {
+        continue
+      }
+
+      const providerScores = scoreBySource.get(sourceIp) ?? {}
+      const candidateWeight = Number(row?.total_count ?? 0)
+      const weight = Number.isFinite(candidateWeight) && candidateWeight > 0 ? candidateWeight : 1
+      providerScores[providerId] = (providerScores[providerId] ?? 0) + weight
+      scoreBySource.set(sourceIp, providerScores)
+    }
+
+    const resolved = {}
+    for (const [sourceIp, providerScores] of scoreBySource.entries()) {
+      const ranked = Object.entries(providerScores)
+        .filter(([, score]) => score > 0)
+        .sort((a, b) => b[1] - a[1])
+
+      if (ranked.length === 0) {
+        continue
+      }
+
+      // In ties, do not assign a provider to avoid misleading branding.
+      if (ranked.length > 1 && ranked[0][1] === ranked[1][1]) {
+        continue
+      }
+
+      resolved[sourceIp] = ranked[0][0]
+    }
+
+    return resolved
+  })
+
+  function knownProviderBrand(row) {
+    if (!isKnownSource(row)) {
+      return null
+    }
+
+    const sourceIp = String(row?.source_ip ?? '').trim()
+    const resolvedProvider = sourceIp ? providerBySourceIp?.[sourceIp] : null
+    const providerId = resolvedProvider ?? detectProviderForRow(row)
+    if (!providerId) {
+      return null
+    }
+
+    return PROVIDER_INDEX[providerId] ?? null
+  }
 
   function trustForRow(row) {
     const override = sourceTrustOverrides?.[row?.source_ip]
@@ -207,7 +302,10 @@
           <div class="source-meta">
             <span class="badge trust-badge {trustBadgeClass(row)}">
               {#if isKnownSource(row)}
-                <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
+                {@const provider = knownProviderBrand(row)}
+                {#if provider?.logo}
+                  <img class="trust-logo" src={provider.logo} alt={provider.label} title={provider.label} />
+                {/if}
               {/if}
               {trustBadgeLabel(row)}
             </span>
@@ -261,7 +359,10 @@
                 <td>
                   <span class="badge trust-badge {trustBadgeClass(row)}">
                     {#if isKnownSource(row)}
-                      <img class="trust-logo" src={mailCampaignsLogo} alt="MailCampaigns" />
+                      {@const provider = knownProviderBrand(row)}
+                      {#if provider?.logo}
+                        <img class="trust-logo" src={provider.logo} alt={provider.label} title={provider.label} />
+                      {/if}
                     {/if}
                     {trustBadgeLabel(row)}
                   </span>
